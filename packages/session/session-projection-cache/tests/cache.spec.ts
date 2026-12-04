@@ -980,6 +980,175 @@ describe('SessionProjectionCache cold-read seeding', () => {
   })
 })
 
+describe('SessionProjectionCache prepared backfill', () => {
+  /** One stored log: turn/start, one mark per group, turn/end. */
+  const storedLog = (marks: string[][]): SessionEvent[] => {
+    const events: SessionEvent[] = [
+      { type: 'turn/start', seq: SessionSeq(0), time: 0, data: { turn: 1 } },
+    ]
+    for (const m of marks) {
+      events.push({ type: 'cache-test/mark', seq: SessionSeq(events.length), time: events.length, data: { marks: m } })
+    }
+    events.push({
+      type: 'turn/end',
+      seq: SessionSeq(events.length),
+      time: events.length,
+      data: { turn: 1, reason: { kind: 'completed' } },
+    })
+    return events
+  }
+
+  /** A prepared Session over the stored log the backfill folds. */
+  const prepared = (meta: SessionHeader, events: readonly SessionEvent[]): Session =>
+    Session.create(meta.id, events, meta)
+
+  const evidence = (events: readonly SessionEvent[], storedEventCount = events.length) => ({
+    asOfSeq: SessionSeq(events.length - 1),
+    storedEventCount: SessionLogOffset(storedEventCount),
+  })
+
+  it('replaces a record whose missing unit row keeps tail restores at floor 0', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-'))
+    roots.push(root)
+    const meta = headerOf(SessionId('backfill-broken'))
+    // The row set a composition with no registered unit left behind: identity
+    // matches, yet this process's unit has nothing to restore from.
+    await seedRecord(root, meta.id, {})
+    const { ctx, cache } = await harness({ root })
+    const events = storedLog([['fresh']])
+
+    const written = whenWritten(ctx, meta.id)
+    cache.backfillPrepared(prepared(meta, events), events, evidence(events))
+    await written
+
+    expect(await storedRows(root, meta.id)).toEqual({
+      'cache-test/marks': { ver: 1, seq: SessionSeq(events.length - 1), val: { marks: ['fresh'] } },
+    })
+    expect(cache.checkpointForRestore(meta, SessionLogOffset(0)).floor).toBe(events.length - 1)
+  })
+
+  it('creates the record for a lifecycle the cache never stored', async () => {
+    const { ctx, cache, root } = await harness()
+    const meta = headerOf(SessionId('backfill-absent'))
+    const events = storedLog([['only']])
+
+    const written = whenWritten(ctx, meta.id)
+    cache.backfillPrepared(prepared(meta, events), events, evidence(events))
+    await written
+
+    expect(await storedRows(root, meta.id)).toEqual({
+      'cache-test/marks': { ver: 1, seq: SessionSeq(events.length - 1), val: { marks: ['only'] } },
+    })
+  })
+
+  it('refolds from the exact log when a stored row cannot seed the fold', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-'))
+    roots.push(root)
+    const meta = headerOf(SessionId('backfill-malformed'))
+    await seedRecord(root, meta.id, {
+      'cache-test/marks': { ver: 1, seq: SessionSeq(0), val: 'not-a-marks-state' },
+    })
+    const { ctx, cache } = await harness({ root })
+    const events = storedLog([['recovered']])
+
+    const written = whenWritten(ctx, meta.id)
+    cache.backfillPrepared(prepared(meta, events), events, evidence(events))
+    await written
+
+    expect((await storedRows(root, meta.id))?.['cache-test/marks']?.val).toEqual({ marks: ['recovered'] })
+  })
+
+  it('never overwrites a record another lifecycle or format generation owns', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-'))
+    roots.push(root)
+    const meta = headerOf(SessionId('backfill-foreign'))
+    const identity = {
+      formatVersion: SESSION_FORMAT_VERSION,
+      createdAt: 9,
+      isSeeded: false,
+      inheritedEventCount: SessionLogOffset(0),
+    }
+    await seedRecord(root, meta.id, { 'cache-test/marks': { ver: 1, seq: SessionSeq(0), val: { marks: ['other'] } } }, identity)
+    const { ctx, cache } = await harness({ root })
+    const events = storedLog([['mine']])
+    const restore = vi.spyOn(ctx.sessionProjections, 'restore')
+
+    cache.backfillPrepared(prepared(meta, events), events, evidence(events))
+
+    expect(restore).not.toHaveBeenCalled()
+    expect((await storedRecord(root, meta.id))?.identity.createdAt).toBe(9)
+    expect((await storedRows(root, meta.id))?.['cache-test/marks']?.val).toEqual({ marks: ['other'] })
+  })
+
+  it('leaves a record that already restores a tail alone', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-'))
+    roots.push(root)
+    const meta = headerOf(SessionId('backfill-usable'))
+    const events = storedLog([['kept']])
+    await seedRecord(root, meta.id, {
+      'cache-test/marks': { ver: 1, seq: SessionSeq(events.length - 1), val: { marks: ['kept'] } },
+    })
+    const { ctx, cache } = await harness({ root })
+    const restore = vi.spyOn(ctx.sessionProjections, 'restore')
+
+    cache.backfillPrepared(prepared(meta, events), events, evidence(events))
+
+    expect(restore).not.toHaveBeenCalled()
+    expect((await storedRows(root, meta.id))?.['cache-test/marks']?.val).toEqual({ marks: ['kept'] })
+  })
+
+  it('never stores a cut a balanced read invented or did not serve', async () => {
+    const { ctx, cache } = await harness()
+    const meta = headerOf(SessionId('backfill-refused'))
+    // Three events in memory, two stored: the last one is a closer, not a log end.
+    const events = [...storedLog([['closer']]), {
+      type: 'turn/end' as const,
+      seq: SessionSeq(3),
+      time: 4,
+      data: { turn: 1, reason: { kind: 'completed' as const } },
+    }]
+    const session = prepared(meta, events)
+    const restore = vi.spyOn(ctx.sessionProjections, 'restore')
+
+    cache.backfillPrepared(session, events, evidence(events, 2))
+    expect(restore).not.toHaveBeenCalled()
+
+    cache.backfillPrepared(session, events, { asOfSeq: SessionSeq(1), storedEventCount: SessionLogOffset(events.length) })
+    expect(restore).not.toHaveBeenCalled()
+  })
+
+  it('never replaces a record a live Session owns', async () => {
+    const { ctx, cache } = await harness()
+    const id = SessionId('backfill-live')
+    const created = whenWritten(ctx, id)
+    const session = ctx.sessions.create(id)
+    await created
+    const events = storedLog([['live']])
+    const restore = vi.spyOn(ctx.sessionProjections, 'restore')
+
+    cache.backfillPrepared(prepared(headerOf(id), events), events, evidence(events))
+
+    expect(restore).not.toHaveBeenCalled()
+    void session
+  })
+
+  it('is fail-soft: a failed durable write logs and never throws', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-'))
+    roots.push(root)
+    const { ctx, cache } = await harness({ root })
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    const meta = headerOf(SessionId('backfill-fail'))
+    // A directory where the record document must land makes the write fail.
+    await mkdir(recordPath(root, meta.id), { recursive: true })
+    const events = storedLog([['lost']])
+
+    expect(() => { cache.backfillPrepared(prepared(meta, events), events, evidence(events)) }).not.toThrow()
+    await vi.waitFor(() => {
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('prepared-read write-back for "backfill-fail" failed'))
+    }, { timeout: 5_000 })
+  })
+})
+
 describe('SessionProjectionCache summary reads', () => {
   it('serves the summary block from stored rows and excludes the marked unit', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-'))

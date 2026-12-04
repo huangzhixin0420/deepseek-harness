@@ -1,7 +1,7 @@
 /** One-shot cold session read through the handle-based persistence seam. */
 
-import { interruptedTurnClosers } from '@deepseek-ai/dsh-session'
-import type { SessionEvent, SessionHeader, SessionId, SessionLogOffset, SessionSeedEventState } from '@deepseek-ai/dsh-session'
+import { interruptedTurnClosers, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionHeader, SessionId, SessionSeedEventState } from '@deepseek-ai/dsh-session'
 import type SessionPersistence from '@deepseek-ai/dsh-session-persistence'
 import type { SessionHandleReadResult } from '@deepseek-ai/dsh-session-persistence'
 
@@ -15,6 +15,11 @@ export interface ColdSessionLog {
   readonly inheritedEventCount: SessionLogOffset
   /** Stored events plus deterministic in-memory closers for an interrupted final turn; nothing is written back. */
   readonly events: SessionEvent[]
+  /**
+   * Count of the stored events at the front of {@link events}. The rest are
+   * in-memory closers, so only a cut within this count is a durable log end.
+   */
+  readonly storedEventCount: SessionLogOffset
 }
 
 /**
@@ -53,5 +58,6 @@ export async function readColdSessionLog(
     header: handle.header,
     inheritedEventCount: handle.inheritedEventCount,
     events: [...events, ...interruptedTurnClosers(events)],
+    storedEventCount: SessionLogOffset(events.length),
   }
 }

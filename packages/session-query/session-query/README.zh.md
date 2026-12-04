@@ -109,7 +109,7 @@ kind: "package-reference"
 
 `observeSession` 不经过列表预检直接构建定点观察。实时观察以当前日志长度固定 cut，并在首次读取时才物化 `events`，因此只需要 header、cursor 或 projection 的消费者永远不会复制日志；日志只会追加，所以延后的首次读取得到的仍然正好是该前缀。冷路径先对存储会话执行 `stat`，再查询自有的有界缓存，缓存键为持久化实例加 `stat` 修订：修订未变则复用已恢复的未发布 Session，不再重读日志；修订变化或持久化实例被替换则经句柄 seam 重新加载并替换条目。缓存保留 `preparedSessionCacheSize` 个条目并按最久未用淘汰，被活跃观察租约钉住的条目从不被淘汰；读取中途转为实时的会话会重试实时路径。
 
-`observeSession` 还接受 `window: { floor? }`，它读取存储日志的尾部窗口，而不是完整解码。此时观察会给出 `baseSeq`——它持有的第一个 seq：用 `seq - baseSeq` 索引 `events`，并把 `hasMore` 读作日志未读的前缀，而不是更短的日志。窗口总是结束于存储日志的最后一个事件，并会加宽以覆盖 `floor`；若本次读取需要投影，还会覆盖投影缓存的 `checkpointForRestore` 下界，`sessionProjections.restore` 正是从该下界折叠这个窗口。历史格式代、seeded fork 切点、没有 `readTail` 的后端、不可用的检查点行，以及需要合成 closer 的尾部，都会回退到完整日志路径，因此两种读法给出同一个精确切面。`windowEvents` 设定默认尾部预算；窗口超过日志一半时同样回退，因为完整读取更便宜且可复用。
+`observeSession` 还接受 `window: { floor? }`，它读取存储日志的尾部窗口，而不是完整解码。此时观察会给出 `baseSeq`——它持有的第一个 seq：用 `seq - baseSeq` 索引 `events`，并把 `hasMore` 读作日志未读的前缀，而不是更短的日志。窗口总是结束于存储日志的最后一个事件，并会加宽以覆盖 `floor`；若本次读取需要投影，还会覆盖投影缓存的 `checkpointForRestore` 下界，`sessionProjections.restore` 正是从该下界折叠这个窗口。历史格式代、seeded fork 切点、没有 `readTail` 的后端、不可用的检查点行，以及需要合成 closer 的尾部，都会回退到完整日志路径，因此两种读法给出同一个精确切面。回退后的完整读取同时修掉自己的成因：冷观察会通过 `backfillPrepared` 把这次折叠写回投影缓存，于是「由注册过更少 unit 的组合写出、或 unit `stateVersion` 较旧」的记录行一旦补齐，就不再永久把该会话逼回全读。需要合成 closer 的尾部与已经可恢复的记录都不写回，因为这两种切面都不是下一次折叠能主张的存储日志末端。`windowEvents` 设定默认尾部预算；窗口超过日志一半时同样回退，因为完整读取更便宜且可复用。
 
 `inspectSession(id, read, signal?)` 准备冷 Session，但不发布或恢复运行它，然后在新的实时或准备状态截面上调用同步的领域读取函数。读取函数可以读取自己拥有的投影或解析策略，但不能修改或保留 Session。读取函数返回或抛出异常后都会释放观察；调用方只保留返回的数据。准备过程复用观察缓存并验证持久化历史。
 

@@ -3175,6 +3175,11 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'all projection values at the event cut.',
       },
       {
+        signature: 'backfillPrepared( session: Session, events: readonly SessionEvent[], evidence: PreparedBackfillEvidence, ): void',
+        description: 'Durably backfill one prepared Session\'s checkpoint from its complete-log fold.\n\nA complete cold fold starts at the Session\'s first event, so the rows it checkpoints equal what the live write-behind would store for the same registered units. Storing them repairs the one record defect a tail restore cannot work around: a record written by a composition that registered fewer units, or at an older unit `stateVersion`, leaves some live unit without a row, `restoreFloor` answers `0`, and every window read of that Session falls back to the complete log for good.\n\nThe write claims only a cut the caller can witness: the folded log must be exactly the stored log (a balanced read\'s in-memory closers are not) and the projection cut must be that log\'s end. It replaces a record only for the lifecycle this Session proves (format generation, `createdAt`, `cwd`, `isSeeded`, and the inherited cut) and only while the record still cannot restore — a restorable record is left alone, since a rewrite would drop the rows of units this process does not register. Like every cache write, this one is fail-soft and fire-and-forget: a lost write costs a longer replay and self-heals on the next write.',
+        parameters: [{ name: 'session', description: 'exact prepared Session whose stored log the fold read completely.' }, { name: 'events', description: 'the complete log that fold read, stored events only.' }, { name: 'evidence', description: 'the fold\'s projection cut and the folded log\'s stored event count.' }],
+      },
+      {
         signature: 'checkpointForRestore( meta: SessionHeader, inheritedEventCount: SessionLogOffset, ): ProjectionCheckpointRestore',
         description: 'The identity-matched rows a cold tail restore may seed from, plus the seq that restore may start at.\n\nThe caller holds a stored header and its exact inherited cut but no decoded log prefix: it reads one stored-log suffix from persistence and folds it with `sessionProjections.restore` from ProjectionCheckpointRestore.floor. That fold is sound only while every live unit still has a version-matching row the log extends past, so the floor is the registry\'s own `restoreFloor` answer: `0` means some live unit must refold from the first event and the caller must fall back to a complete read, while `undefined` means no live unit needs folding at all. A lifecycle the cache never recorded has no rows, so it reads as that same fall-back. The rows are the stored record\'s own tables, not a copy — `restore` only reads them, and the caller must neither mutate nor retain them.',
         parameters: [{ name: 'meta', description: 'the stored session header (identity witness).' }, { name: 'inheritedEventCount', description: 'exact inherited prefix length of the stored log.' }],
@@ -8149,6 +8154,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'PreparedAdapterCall',
     declaration: 'export interface PreparedAdapterCall {\n    readonly model: LlmResolvedModelInfo;\n    stream(options: GenerateOptions): AsyncIterable<StreamChunk>;\n}',
+  },
+  {
+    name: 'PreparedBackfillEvidence',
+    declaration: 'export interface PreparedBackfillEvidence {\n    readonly asOfSeq: SessionSeqCursor;\n    readonly storedEventCount: SessionLogOffset;\n}',
   },
   {
     name: 'PreparedDeepSeekLlmApiExtension',

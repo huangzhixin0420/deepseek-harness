@@ -19,12 +19,13 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { snapshotJsonValue } from '@deepseek-ai/dsh-util-values'
-import { SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type {
   Session,
   SessionEvent,
   SessionHeader,
   SessionId,
+  SessionSeqCursor,
 } from '@deepseek-ai/dsh-session'
 import type {
   ProjectionCheckpoint,
@@ -98,6 +99,24 @@ export interface ProjectionCheckpointRestore {
   readonly rows: ProjectionCheckpoint
   /** Lowest seq a tail restore may start at, or `undefined` when no live unit needs folding. */
   readonly floor: SessionLogOffset | undefined
+}
+
+/**
+ * The caller's evidence that one prepared fold is the authoritative cut of a
+ * stored log, and therefore safe to store as that session's checkpoint.
+ */
+export interface PreparedBackfillEvidence {
+  /**
+   * Projection cut the fold served. It must be the prepared Session's own
+   * cursor: rows folded at any other cut describe a log this caller did not read.
+   */
+  readonly asOfSeq: SessionSeqCursor
+  /**
+   * Exact stored event count of the folded log. A balanced read appends
+   * in-memory closers to an interrupted tail, so a log that grew past this
+   * count ends at a cut no stored log holds.
+   */
+  readonly storedEventCount: SessionLogOffset
 }
 
 /** Per-session write-behind bookkeeping (live sessions only; dropped at retire). */
@@ -257,6 +276,78 @@ export class SessionProjectionCache extends Service {
       // Cached rows are disposable derived data. Retry from the exact log so a
       // stale schema cannot make a valid Session unreadable.
       return this.ctx.sessionProjections.hydrate(session, {}, events, SessionLogOffset(0))
+    }
+  }
+
+  /**
+   * Durably backfill one prepared Session's checkpoint from its complete-log
+   * fold.
+   *
+   * A complete cold fold starts at the Session's first event, so the rows it
+   * checkpoints equal what the live write-behind would store for the same
+   * registered units. Storing them repairs the one record defect a tail
+   * restore cannot work around: a record written by a composition that
+   * registered fewer units, or at an older unit `stateVersion`, leaves some
+   * live unit without a row, `restoreFloor` answers `0`, and every window read
+   * of that Session falls back to the complete log for good.
+   *
+   * The write claims only a cut the caller can witness: the folded log must be
+   * exactly the stored log (a balanced read's in-memory closers are not) and
+   * the projection cut must be that log's end. It replaces a record only for
+   * the lifecycle this Session proves (format generation, `createdAt`, `cwd`,
+   * `isSeeded`, and the inherited cut) and only while the record still cannot
+   * restore — a restorable record is left alone, since a rewrite would drop the
+   * rows of units this process does not register. Like every cache write, this
+   * one is fail-soft and fire-and-forget: a lost write costs a longer replay
+   * and self-heals on the next write.
+   * @param session - exact prepared Session whose stored log the fold read completely.
+   * @param events - the complete log that fold read, stored events only.
+   * @param evidence - the fold's projection cut and the folded log's stored event count.
+   */
+  backfillPrepared(
+    session: Session,
+    events: readonly SessionEvent[],
+    evidence: PreparedBackfillEvidence,
+  ): void {
+    if (evidence.storedEventCount !== events.length) return
+    if (evidence.asOfSeq !== cursorBefore(SessionLogOffset(events.length))) return
+    // A live Session owns this record: its write-behind is fresher than any cold fold.
+    if (this.ctx.sessions.get(session.id) !== undefined) return
+    const identity = identityOf(session.header, session.inheritedEventCount)
+    const stored = this.requireTable().get(session.id)
+    if (stored !== undefined) {
+      if (!identityMatches(stored.identity, identity)) return
+      // A restorable record is left alone; `undefined` means no live unit needs a row.
+      if (this.ctx.sessionProjections.restoreFloor(stored.rows) !== 0) return
+    }
+    void this.put(session.id, identity, this.foldBackfill(stored?.rows ?? {}, session, events))
+      .catch((error: unknown) => {
+        this.ctx.logger.warn(`session projection cache: prepared-read write-back for "${session.id}" failed (cache stays stale): ${String(error)}`)
+      })
+  }
+
+  /**
+   * Refold the complete log into the checkpoint rows to store. A stored row
+   * this process cannot parse or place cannot seed the fold; the exact log
+   * still can, which is why the retry starts from no rows at all.
+   */
+  private foldBackfill(
+    rows: ProjectionCheckpoint,
+    session: Session,
+    events: readonly SessionEvent[],
+  ): ProjectionCheckpoint {
+    const restore = (checkpoint: ProjectionCheckpoint): ProjectionCheckpoint =>
+      this.ctx.sessionProjections.restore(
+        checkpoint,
+        events,
+        SessionLogOffset(0),
+        session.header,
+        session.inheritedEventCount,
+      ).checkpoint
+    try {
+      return restore(rows)
+    } catch {
+      return restore({})
     }
   }
 
@@ -443,6 +534,11 @@ export class SessionProjectionCache extends Service {
     if (this.table === undefined) throw new Error('session projection cache is not initialized')
     return this.table
   }
+}
+
+/** Convert a log length to the inclusive cursor of its last event. */
+function cursorBefore(offset: SessionLogOffset): SessionSeqCursor {
+  return offset === 0 ? -1 : SessionSeq(offset - 1)
 }
 
 /** Project a header onto the identity fields a header alone can witness. */

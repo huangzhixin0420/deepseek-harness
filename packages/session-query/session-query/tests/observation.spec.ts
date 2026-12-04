@@ -807,12 +807,25 @@ describe('SessionObservationReader cold projections', () => {
     ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }))
     const snapshot = { asOfSeq: 0, values: {} }
     const hydratePrepared = vi.fn().mockReturnValue(snapshot)
-    ctx.provide('sessionProjectionCache', { hydratePrepared } as never)
+    const backfillPrepared = vi.fn()
+    ctx.provide('sessionProjectionCache', { hydratePrepared, backfillPrepared } as never)
 
-    using observed = await new SessionObservationReader(ctx).read(meta.id)
+    const reader = new SessionObservationReader(ctx)
+    using observed = await reader.read(meta.id)
 
     expect(observed.projections).toBe(snapshot)
     expect(hydratePrepared).toHaveBeenCalledOnce()
+    // The complete fold offers its cut once, so a record another composition
+    // left without this unit's row is repaired for later window reads.
+    expect(backfillPrepared).toHaveBeenCalledOnce()
+    expect(backfillPrepared.mock.calls[0]?.[2]).toEqual({
+      asOfSeq: 0,
+      storedEventCount: SessionLogOffset(1),
+    })
+    // Repeat reads reuse the same prepared fold and upload nothing again.
+    using again = await reader.read(meta.id)
+    expect(again.projections).toBe(snapshot)
+    expect(backfillPrepared).toHaveBeenCalledOnce()
     await ctx.fiber.dispose()
   })
 
@@ -954,6 +967,7 @@ describe('SessionObservationReader trailing window', () => {
       // The complete path folds from `init` here, so both cuts must agree.
       hydratePrepared: (session: Session, log: readonly SessionEvent[]) =>
         ctx.sessionProjections.hydrate(session, {}, log, SessionLogOffset(0)),
+      backfillPrepared: () => undefined,
     } as never)
     const reader = new SessionObservationReader(ctx)
 
@@ -996,6 +1010,7 @@ describe('SessionObservationReader trailing window', () => {
     ctx.provide('sessionProjectionCache', {
       checkpointForRestore: vi.fn().mockReturnValue({ rows: {}, floor: SessionLogOffset(0) }),
       hydratePrepared: () => ({ asOfSeq: -1, values: {} }),
+      backfillPrepared: () => undefined,
     } as never)
 
     using observed = await new SessionObservationReader(ctx).read(meta.id, { window: {} })
@@ -1027,6 +1042,7 @@ describe('SessionObservationReader trailing window', () => {
     const floor = events.length - 24
     ctx.provide('sessionProjectionCache', {
       checkpointForRestore: vi.fn().mockReturnValue(checkpointAt(events, floor)),
+      backfillPrepared: () => undefined,
     } as never)
     const reader = new SessionObservationReader(ctx, 5, 10)
     const handleReads = counters.read

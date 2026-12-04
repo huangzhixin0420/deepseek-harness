@@ -983,6 +983,7 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
   ProjectionSnapshot: 'session-projection.md',
   ProjectionCheckpoint: 'session-projection.md',
   ProjectionCheckpointRestore: 'session-projection.md',
+  PreparedBackfillEvidence: 'session-projection.md',
   DirectoryPickerCapability: 'workspace.md',
   DirectoryListing: 'workspace.md',
   TypertContribution: 'typert.md',

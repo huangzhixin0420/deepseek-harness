@@ -246,7 +246,7 @@ Generated from source by `scripts/gen-cordis-catalog.ts` (verified fresh by `pnp
 
 ### `ctx.sessionProjectionCache` — `SessionProjectionCache`
 
-The persisted projection cache service. Opens the `session_projcache` domain at init, checkpoints live sessions on a throttled write-behind (count/interval triggers from Config) plus three mandatory points — session creation, `turn/end`, and session disposal (the live-to-cold moment) — and serves the cached rows for a session header. Every durable write is fail-soft: failures log a warning and the cache self-heals on the next write.
+The persisted projection cache service. Opens the `session_projcache` domain at init, checkpoints live sessions on a throttled write-behind (count/interval triggers from Config) plus three mandatory points — session creation, `turn/end`, and session disposal (the live-to-cold moment) — and serves the cached rows for a session header. A cold owner that folded one session's complete stored log may also rewrite that record through `backfillPrepared`, which repairs a checkpoint that a leaner unit composition or an older unit `stateVersion` left unusable for tail restores. Every durable write is fail-soft: failures log a warning and the cache self-heals on the next write.
 
 ```ts cordis-catalog
 /**
@@ -297,6 +297,33 @@ cachedPredecessorTitle(meta: SessionHeader): ProjectionSnapshot | undefined
  * @returns all projection values at the event cut.
  */
 hydratePrepared( session: Session, events: readonly SessionEvent[], ): ProjectionSnapshot
+
+/**
+ * Durably backfill one prepared Session's checkpoint from its complete-log
+ * fold.
+ *
+ * A complete cold fold starts at the Session's first event, so the rows it
+ * checkpoints equal what the live write-behind would store for the same
+ * registered units. Storing them repairs the one record defect a tail
+ * restore cannot work around: a record written by a composition that
+ * registered fewer units, or at an older unit `stateVersion`, leaves some
+ * live unit without a row, `restoreFloor` answers `0`, and every window read
+ * of that Session falls back to the complete log for good.
+ *
+ * The write claims only a cut the caller can witness: the folded log must be
+ * exactly the stored log (a balanced read's in-memory closers are not) and
+ * the projection cut must be that log's end. It replaces a record only for
+ * the lifecycle this Session proves (format generation, `createdAt`, `cwd`,
+ * `isSeeded`, and the inherited cut) and only while the record still cannot
+ * restore — a restorable record is left alone, since a rewrite would drop the
+ * rows of units this process does not register. Like every cache write, this
+ * one is fail-soft and fire-and-forget: a lost write costs a longer replay
+ * and self-heals on the next write.
+ * @param session - exact prepared Session whose stored log the fold read completely.
+ * @param events - the complete log that fold read, stored events only.
+ * @param evidence - the fold's projection cut and the folded log's stored event count.
+ */
+backfillPrepared( session: Session, events: readonly SessionEvent[], evidence: PreparedBackfillEvidence, ): void
 
 /**
  * The identity-matched rows a cold tail restore may seed from, plus the seq

@@ -27,7 +27,7 @@ kind: "package-reference"
 
 会话页头的普通面包屑使用会话标题。subagent 面包屑优先使用创建时的原始描述（`entry.label`），其次使用智能体名称（`entry.name`），最后回退到 Session id。普通与 subagent 面包屑标题均使用 14px 文字和 20px 行高。当会话的直接目录有子项或读取失败时，后代数量触发器渲染在页头操作区中预设标签之后，不带任何面包屑分隔符。目录缺席或为空时隐藏数量触发器，除非根 Session 已开启且可用的 Team 任务板有共享任务或任务记录错误。仅开启 Team 模式不会显示空入口。触发器打开该直接目录，以总数作为无障碍名称、运行数作为无障碍描述，并在用户显式打开时发现下一层目录。选择任意深度，即可用该子会话的确切 `{parentSessionId, childSessionId, mode}` 地址打开其对话；也可以使用非当前本地行的行尾箭头在右侧 Sidebar 打开同一地址，并在空间允许时优先使用独立分栏。
 
-本包注册 `dsh-resource://subagentchat/session/<child>?parent=<parent>&mode=<mode>` 资源与 builtin Sidebar tab 类型。资源直接根据地址保留 child 的 `SessionReference`，不刷新 parent 目录，并在 tab 记录关闭时释放 reference。tab 通过 `sidebar.chat.conversation` 渲染共享 `conversation.content` Factory，把局部 View 固定为 Chat，并省略主 Conversation 的 Header 与宽度控制。
+本包注册 `dsh-resource://subagentchat/session/<child>?parent=<parent>&mode=<mode>` 资源与 builtin Sidebar tab 类型。资源直接根据地址保留 child 的 `SessionReference`，不刷新 parent 目录；每次打开持有自己的引用，并在 tab 记录关闭时释放它。provider 另外为最近使用的六个完整地址（含 parent 与 mode）保留一个缓存自有的引用，因此重新打开刚关闭的对话会复用已打开的 Session 窗口，而不重复 Host 历史打开。容量溢出只释放缓存自有的引用，不会提前销毁仍打开的 tab 持有的引用；插件卸载时释放全部缓存引用。直接打开 subagent 的导航行为不变。tab 通过 `sidebar.chat.conversation` 渲染共享 `conversation.content` Factory，把局部 View 固定为 Chat，并省略主 Conversation 的 Header 与宽度控制。
 
 每个打开的目录菜单宽度均为 360px，外层内边距为 6px，并受布局视口可用宽度约束。仅当 Team 模式已开启、存在至少一个未删除的共享任务且 footer 扩展可用时，根菜单才显示不可折叠的“子智能体”和“共享任务”标题。“子智能体”标题使用 Users 图标，仅统计直接条目，依次显示已完成、进行中、未运行和外部任务数量；省略零值，分隔符与输入区任务列表一致。外部任务不计入运行中或已完成数量。空的“子智能体”区域仅在同时展示共享任务时显示“暂无子智能体”。Team 模式关闭或没有共享任务时，菜单仅显示 subagent 列表，不显示区域标题、共享任务模块、空状态文案或分隔线；真实的任务记录错误仍以独立警告显示。共享任务上方保留 4px 外边距，不显示分隔线。两个区域标题均保留 7px 图标与文字间距，并在统计数量前额外留出 4px。仅菜单本身滚动，各区域不单独滚动。在兼容 WebKit 的浏览器中，原生 5px 滚动条位于右侧 6px 内边距内，轨道两端内缩，并保留稳定的滚动条空间，使内容在需要滚动时保持原有宽度。其他浏览器保留标准原生滚动条。
 
@@ -58,6 +58,10 @@ kind: "package-reference"
 <summary>实现细节——点击展开</summary>
 
 [子代理运行时](../../subagent/subagent/README.zh.md)负责 continuation 与中断；[对话参考](../ui-conversation/README.zh.md)说明编辑器行为。
+
+### 最近对话引用
+
+`SubagentChatReferenceCache`（`src/client/sidebar-chat/recent.ts`）以 `sidebarChatRecent` 来源标签为每个完整资源地址持有一个 `SessionReference`，在 tab 关闭后保留最近使用的六个。命中只刷新新旧顺序，不重复保留；容量溢出只释放缓存自有的引用，仍打开的 tab 保留自己的引用。打开被拒的引用会被丢弃而不是缓存，插件卸载时释放全部条目。
 
 ### 目录派生
 
@@ -126,6 +130,7 @@ one-shot 和模式未知的 child 选用只读编辑器。可继续 child 经由
 - **祖先菜单的未缓存分支需要键盘激活**：悬停不读取，点击祖先标题会导航。聚焦标题后按 ArrowDown，可在不离开当前 Session 的情况下准备这一层。
 - **单层发现会在中断后停止**：意外的读取拒绝会停止后续兄弟节点，并记录到控制台。重连可能在直接子节点读取前中断发现；需再次显式打开菜单来准备这一层。
 - **`@` 引用仍是显示标题文本**：重复或改名后的 label 会有歧义，因此它们刻意不获得继续执行语义。
+- **刚关闭的对话最多保留六个 Session 窗口**：缓存对保留引用设了上限，但最近使用的六个对话会保持打开，直到被淘汰或插件卸载；没有按对话关闭缓存的开关。
 
 <a id="dev-note"></a>
 ### 开发备注

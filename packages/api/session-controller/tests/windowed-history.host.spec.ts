@@ -131,6 +131,7 @@ async function fixture(turns: number): Promise<{
     checkpointForRestore,
     hydratePrepared: (session: Session, log: readonly SessionEvent[]) =>
       ctx.sessionProjections.hydrate(session, {}, log, SessionLogOffset(0)),
+    backfillPrepared: () => undefined,
   } as never)
   return { ctx, header, events, baseSeq, checkpointForRestore }
 }

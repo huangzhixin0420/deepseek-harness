@@ -97,8 +97,12 @@ interface PreparedEntry {
   readonly session: Session
   /** Immutable balanced log (stored events plus in-memory interrupted-turn closers). */
   readonly events: readonly SessionEvent[]
+  /** Exact stored event count at the front of {@link events}; closers beyond it are not durable. */
+  readonly storedEventCount: SessionLogOffsetType
   /** Active observation leases; a pinned entry (`refs > 0`) is never evicted. */
   refs: number
+  /** Whether this entry already offered its complete fold to the projection cache. */
+  backfilled: boolean
 }
 
 /**
@@ -366,7 +370,9 @@ export class SessionObservationReader {
           revision: snapshot.revision,
           session,
           events: Object.freeze(seed),
+          storedEventCount: loaded.storedEventCount,
           refs: 0,
+          backfilled: false,
         }
         this.store(sessionId, entry)
       }
@@ -544,9 +550,22 @@ export class SessionObservationReader {
     const registry = this.ctx.get('sessionProjections')
     if (registry === undefined) return undefined
     const cache = this.ctx.get('sessionProjectionCache')
-    return cache === undefined
-      ? registry.hydrate(entry.session, {}, entry.events, SessionLogOffset(0))
-      : cache.hydratePrepared(entry.session, entry.events)
+    if (cache === undefined) {
+      return registry.hydrate(entry.session, {}, entry.events, SessionLogOffset(0))
+    }
+    const projections = cache.hydratePrepared(entry.session, entry.events)
+    // This fold read the complete log, so it is the authoritative cut a live
+    // checkpoint writes. Storing it repairs a record whose missing unit rows
+    // would otherwise keep sending every window read back to the complete log.
+    // One offer per prepared entry: repeat reads and leases share the fold.
+    if (!entry.backfilled) {
+      entry.backfilled = true
+      cache.backfillPrepared(entry.session, entry.events, {
+        asOfSeq: projections.asOfSeq,
+        storedEventCount: entry.storedEventCount,
+      })
+    }
+    return projections
   }
 }
 

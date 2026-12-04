@@ -12,6 +12,7 @@ import type {
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type { NS } from '../locales.ts'
+import { SubagentChatReferenceCache } from './recent.ts'
 import css from './SidebarChat.module.css'
 
 /** Stable implementation identity for the Sidebar tab body. */
@@ -29,6 +30,8 @@ export interface SubagentChatResource {
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
     sidebarChat: unknown
+    /** Cache-owned references that keep recently closed Sidebar chats open. */
+    sidebarChatRecent: unknown
   }
 }
 
@@ -99,15 +102,21 @@ function isAbortRequested(signal: AbortSignal): boolean {
   return signal.aborted
 }
 
-function subagentChatResourceProvider(sessions: ISessions): ResourceProvider<'subagentchat'> {
+function subagentChatResourceProvider(
+  sessions: ISessions,
+  recent: SubagentChatReferenceCache,
+): ResourceProvider<'subagentchat'> {
   return {
     protocol: 'subagentchat',
     async *open(resourceAddress, { signal }) {
       const address = parseSubagentChatAddress(resourceAddress)
       if (address === undefined) throw new Error(`ui-subagent: invalid chat resource address "${resourceAddress}"`)
       if (isAbortRequested(signal)) return
+      // The tab's own reference follows this stream; the cache keeps a second
+      // one so closing the tab leaves the Session window open for the next visit.
       const reference = sessions.retain(address, { source: 'sidebarChat', signal })
       try {
+        recent.acquire(resourceAddress, address)
         yield { ok: true, value: { address, reference } }
         await waitForAbort(signal)
       } finally {
@@ -171,8 +180,10 @@ export function SidebarChatTab({ useResource, useTabInfo, SessionProvider, rende
  * @param t - Chat namespace translator used for fallback tab titles.
  */
 export function registerSidebarChat(ctx: Context, t: TranslateNS<typeof NS>): void {
+  const recent = new SubagentChatReferenceCache(ctx.sessions)
+  ctx.effect(() => () => { recent.dispose() }, 'ui-subagent: Sidebar chat recent references')
   ctx.effect(
-    () => ctx.resources.register(subagentChatResourceProvider(ctx.sessions)),
+    () => ctx.resources.register(subagentChatResourceProvider(ctx.sessions, recent)),
     'ui-subagent: Sidebar chat resources',
   )
   ctx.effect(() => ctx.sidebarRightTabs.register({
