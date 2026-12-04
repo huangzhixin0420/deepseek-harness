@@ -473,6 +473,67 @@ describe('SessionProjectionCache write policy', () => {
   })
 })
 
+describe('SessionProjectionCache tail-restore checkpoint', () => {
+  it('returns the identity-matched rows with the lowest row watermark as the restore floor', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-'))
+    roots.push(root)
+    await seedRecord(root, 'restore-floor', {
+      'cache-test/marks': { ver: 1, seq: SessionSeq(7), val: { marks: ['a'] } },
+    })
+    const { cache } = await harness({ root })
+
+    const restore = cache.checkpointForRestore(headerOf(SessionId('restore-floor')), SessionLogOffset(0))
+
+    expect(restore.floor).toBe(SessionLogOffset(7))
+    expect(restore.rows).toEqual({ 'cache-test/marks': { ver: 1, seq: 7, val: { marks: ['a'] } } })
+  })
+
+  it('reports floor 0 when a live unit has no usable row', async () => {
+    const { cache } = await harness()
+
+    // No record at all: every live unit would have to refold from the first event.
+    expect(cache.checkpointForRestore(headerOf(SessionId('never-cached')), SessionLogOffset(0)))
+      .toMatchObject({ rows: {}, floor: 0 })
+
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-'))
+    roots.push(root)
+    // A version-mismatched row is unusable for the current unit as well.
+    await seedRecord(root, 'stale-version', {
+      'cache-test/marks': { ver: 2, seq: SessionSeq(7), val: { marks: ['stale'] } },
+    })
+    const stale = await harness({ root })
+    expect(stale.cache.checkpointForRestore(headerOf(SessionId('stale-version')), SessionLogOffset(0)))
+      .toMatchObject({ floor: 0 })
+  })
+
+  it('reports no floor when no live unit needs folding', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-'))
+    roots.push(root)
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(Storage)
+    await ctx.plugin({ name: storageJsonName, inject: storageJsonInject, apply: storageJsonApply, Config: storageJsonConfig }, { root })
+    await ctx.plugin({ name: storageDomainName, inject: storageDomainInject, apply: storageDomainApply, Config: storageDomainConfig }, { backend: 'json' })
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(SessionProjectionCache, { writeEveryEvents: 100, writeIntervalMs: 60_000 })
+
+    // With no registered unit the registry folds nothing, so no log read is owed
+    // even though this lifecycle has no stored record either.
+    expect(ctx.sessionProjectionCache.checkpointForRestore(headerOf(SessionId('no-units')), SessionLogOffset(0)))
+      .toEqual({ rows: {}, floor: undefined })
+  })
+
+  it('refuses a cut the lifecycle identity cannot vouch for', async () => {
+    const { cache } = await harness()
+
+    expect(() => cache.checkpointForRestore(
+      { ...headerOf(SessionId('wrong-cut')), isSeeded: false },
+      SessionLogOffset(3),
+    )).toThrow('unseeded projection-cache identity inherited event count must be 0')
+  })
+})
+
 describe('SessionProjectionCache listing read', () => {
   it('rejects a nonzero inherited cut for an unseeded header on the fold face', async () => {
     const { cache } = await harness()

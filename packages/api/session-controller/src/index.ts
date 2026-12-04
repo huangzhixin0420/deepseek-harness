@@ -34,6 +34,8 @@ import { ArchivedSessionGate } from './archived-session-gate.ts'
 import type {
   ModelCatalog,
   SessionWorkspacePathApplication,
+  SessionActivateRequest,
+  SessionActivateValue,
   SessionAddress,
   SessionAttachmentRequest,
   SessionAttachmentValue,
@@ -609,6 +611,17 @@ export class SessionController extends TypertRemoteService {
   @Remote({ mode: 'stream' })
   follow(request: SessionFollowRequest, signal: AbortSignal): AsyncIterable<SessionFollowFrame> {
     return this.webController.follow(request, signal)
+  }
+
+  /**
+   * Start background activation of one cold Session after its opening snapshot.
+   * @param request - durable address of the Session to activate.
+   * @param signal - cancellation for the opening observation read.
+   * @returns the admission receipt, returned without waiting for Agent preparation.
+   */
+  @Remote('activate')
+  activate(request: SessionActivateRequest, signal: AbortSignal): Promise<SessionActivateValue> {
+    return this.webController.activate(request, signal)
   }
 
   /**

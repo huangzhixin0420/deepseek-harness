@@ -105,7 +105,7 @@ it('publishes a complete-log result independently of the visible page and releas
   }
   session.append('assistant/attempt', { turn: 1, step: 601, stream: [] })
   const ending = session.append('turn/end', { turn: 1, reason: failed('SERVER') }).seq
-  const page = paginate(history, undefined, 500, ending, { minMessages: 50, minTurns: 2 })
+  const page = paginate(history, SessionLogOffset(0), undefined, 500, ending, { minMessages: 50, minTurns: 2 })
   expect(page.hasMore).toBe(true)
   expect(page.events.some(event => event.type === 'turn/start')).toBe(false)
   expect(ctx.sessionProjections.snapshot(session).values.conversationContinuation).toBe(ending)

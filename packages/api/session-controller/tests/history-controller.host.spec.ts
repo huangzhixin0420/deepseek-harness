@@ -1,6 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
 import { createMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import SessionStore, { SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { HistoryController } from '../src/history/controller.ts'
 import { WebController } from '../src/web/controller.ts'
@@ -85,7 +85,11 @@ describe('HistoryController passive reads', () => {
     expect(limited.truncated).toBe(true)
     const interval = await f.history.assistantOutput(f.session.id, first.seq, second.seq, 2, f.abort.signal)
     expect(interval.records.map(record => record.event.seq)).toEqual([second.seq])
-    expect(observe).toHaveBeenCalledWith(f.session.id, { signal: f.abort.signal, projectionMode: 'none' })
+    expect(observe).toHaveBeenCalledWith(f.session.id, {
+      signal: f.abort.signal,
+      projectionMode: 'none',
+      window: { floor: SessionLogOffset(0) },
+    })
     await expect(f.history.assistantOutput(f.session.id, -1, 9, 2, f.abort.signal)).rejects.toMatchObject({ code: 'gateway/internal' })
   })
 

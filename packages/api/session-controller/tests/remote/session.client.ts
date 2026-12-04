@@ -22,6 +22,7 @@ export { followSnapshot } from './history.client.ts'
 /** Endpoints a Session opens and calls for its history. */
 export const FOLLOW = 'session/follow'
 export const PAGE = 'session/page'
+export const ACTIVATE = 'session/activate'
 
 /** A history answer as the Host returns it, possibly still pending. */
 export type HistoryAnswer = RemoteResult<SessionEventsPage> | Promise<RemoteResult<SessionEventsPage>>
@@ -145,6 +146,7 @@ export const sessionWorld: RemoteTable = {
       data: 'AA==',
     }),
     'session/page': pageRule(ok({ cursor: -1, records: [], hasMore: false })),
+    'session/activate': ok({ accepted: true }),
     'session/projections': ok({ kind: 'sequenced', asOfSeq: -1, values: { subagentCatalog: [] } }),
     'subagents/prompt': ok({ messageId: 'fake-message' }),
     'subagents/interruptByUser': ok({ accepted: true }),

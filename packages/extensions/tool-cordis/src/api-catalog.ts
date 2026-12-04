@@ -3048,6 +3048,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'a complete opening snapshot followed by gap-free durable event frames and optional cursorless assistant-stream frames.',
       },
       {
+        signature: '@Remote(\'activate\') activate(request: SessionActivateRequest, signal: AbortSignal): Promise<SessionActivateValue>',
+        description: 'Start background activation of one cold Session after its opening snapshot.',
+        parameters: [{ name: 'request', description: 'durable address of the Session to activate.' }, { name: 'signal', description: 'cancellation for the opening observation read.' }],
+        returns: 'the admission receipt, returned without waiting for Agent preparation.',
+      },
+      {
         signature: '@Remote(\'projections\') projections(request: SessionProjectionsRequest, signal: AbortSignal): Promise<SessionProjectionsValue>',
         description: 'Read exact projections, returning cached hints only when migration is required.',
         parameters: [{ name: 'request', description: 'Session whose current values are required.' }, { name: 'signal', description: 'cancellation for the Session read.' }],
@@ -3167,6 +3173,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Hydrate projection cells for an already-prepared Session without another persistence read. The cache seeds matching rows; the supplied exact log advances every unit to the observation cut. No checkpoint is written because the logical observation may contain recovery events not yet durable.',
         parameters: [{ name: 'session', description: 'exact unpublished Session retained by persistence.' }, { name: 'events', description: 'exact logical event prefix represented by the observation.' }],
         returns: 'all projection values at the event cut.',
+      },
+      {
+        signature: 'checkpointForRestore( meta: SessionHeader, inheritedEventCount: SessionLogOffset, ): ProjectionCheckpointRestore',
+        description: 'The identity-matched rows a cold tail restore may seed from, plus the seq that restore may start at.\n\nThe caller holds a stored header and its exact inherited cut but no decoded log prefix: it reads one stored-log suffix from persistence and folds it with `sessionProjections.restore` from ProjectionCheckpointRestore.floor. That fold is sound only while every live unit still has a version-matching row the log extends past, so the floor is the registry\'s own `restoreFloor` answer: `0` means some live unit must refold from the first event and the caller must fall back to a complete read, while `undefined` means no live unit needs folding at all. A lifecycle the cache never recorded has no rows, so it reads as that same fall-back. The rows are the stored record\'s own tables, not a copy — `restore` only reads them, and the caller must neither mutate nor retain them.',
+        parameters: [{ name: 'meta', description: 'the stored session header (identity witness).' }, { name: 'inheritedEventCount', description: 'exact inherited prefix length of the stored log.' }],
+        returns: 'the identity-matched rows and their restore floor.',
       },
       {
         signature: 'async write(session: Session): Promise<void>',
@@ -8215,6 +8227,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ProjectionCheckpoint = Record<string, ProjectionCheckpointRow>;',
   },
   {
+    name: 'ProjectionCheckpointRestore',
+    declaration: 'export interface ProjectionCheckpointRestore {\n    readonly rows: ProjectionCheckpoint;\n    readonly floor: SessionLogOffset | undefined;\n}',
+  },
+  {
     name: 'ProjectionCheckpointRow',
     declaration: 'export interface ProjectionCheckpointRow {\n    ver: number;\n    seq: SessionSeqCursor;\n    val: unknown;\n}',
   },
@@ -8775,6 +8791,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SessionAccess = \'read\' | \'write\';',
   },
   {
+    name: 'SessionActivateRequest',
+    declaration: 'export interface SessionActivateRequest {\n    readonly address: SessionAddress;\n}',
+  },
+  {
+    name: 'SessionActivateValue',
+    declaration: 'export interface SessionActivateValue {\n    readonly accepted: true;\n}',
+  },
+  {
     name: 'SessionActivity',
     declaration: 'export interface SessionActivity {\n    readonly kind: SessionActivityKind;\n    readonly items?: readonly SessionActivityItem[];\n}',
   },
@@ -8980,7 +9004,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionHandle',
-    declaration: 'export interface SessionHandle extends AsyncDisposable {\n    readonly id: SessionId;\n    readonly header: SessionHeader;\n    readonly inheritedEventCount: SessionLogOffset;\n    readonly access: SessionAccess;\n    read(offset?: number, length?: number, options?: SessionHandleReadOptions): Promise<SessionHandleReadResult>;\n    append(events: readonly SessionEvent[], options?: SessionHandleAppendOptions): Promise<void>;\n    flush(options?: SessionHandleFlushOptions): Promise<void>;\n    close(): Promise<void>;\n}',
+    declaration: 'export interface SessionHandle extends AsyncDisposable {\n    readonly id: SessionId;\n    readonly header: SessionHeader;\n    readonly inheritedEventCount: SessionLogOffset;\n    readonly access: SessionAccess;\n    read(offset?: number, length?: number, options?: SessionHandleReadOptions): Promise<SessionHandleReadResult>;\n    readTail?(maxEvents: number, options?: SessionHandleTailReadOptions): Promise<SessionHandleTailReadResult>;\n    append(events: readonly SessionEvent[], options?: SessionHandleAppendOptions): Promise<void>;\n    flush(options?: SessionHandleFlushOptions): Promise<void>;\n    close(): Promise<void>;\n}',
   },
   {
     name: 'SessionHandleAppendOptions',
@@ -8997,6 +9021,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionHandleReadResult',
     declaration: 'export interface SessionHandleReadResult {\n    readonly eventState: SessionSeedEventState;\n    readonly events: readonly SessionEvent[];\n}',
+  },
+  {
+    name: 'SessionHandleTailReadOptions',
+    declaration: 'export interface SessionHandleTailReadOptions {\n    readonly signal?: AbortSignal;\n}',
+  },
+  {
+    name: 'SessionHandleTailReadResult',
+    declaration: 'export interface SessionHandleTailReadResult {\n    readonly eventState: SessionSeedEventState;\n    readonly events: readonly SessionEvent[];\n    readonly logLength: SessionLogOffset;\n    readonly baseSeq: SessionLogOffset;\n}',
   },
   {
     name: 'SessionHeader',
@@ -9080,11 +9112,11 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionObservation',
-    declaration: 'export interface SessionObservation extends Disposable {\n    readonly source: \'live\' | \'prepared\';\n    readonly header: SessionHeader;\n    readonly inheritedEventCount: SessionLogOffsetType;\n    readonly events: readonly SessionEvent[];\n    readonly cursor: SessionSeqCursor;\n    readonly revision?: SessionPersistenceRevision;\n    readonly projections?: ProjectionSnapshot;\n    retain(): SessionObservation;\n}',
+    declaration: 'export interface SessionObservation extends Disposable {\n    readonly source: \'live\' | \'prepared\' | \'window\';\n    readonly header: SessionHeader;\n    readonly inheritedEventCount: SessionLogOffsetType;\n    readonly baseSeq: SessionLogOffsetType;\n    readonly events: readonly SessionEvent[];\n    readonly cursor: SessionSeqCursor;\n    readonly revision?: SessionPersistenceRevision;\n    readonly projections?: ProjectionSnapshot;\n    retain(): SessionObservation;\n}',
   },
   {
     name: 'SessionObservationOptions',
-    declaration: 'export interface SessionObservationOptions {\n    readonly signal?: AbortSignal;\n    readonly projectionMode?: \'all\' | \'none\';\n}',
+    declaration: 'export interface SessionObservationOptions {\n    readonly signal?: AbortSignal;\n    readonly projectionMode?: \'all\' | \'none\';\n    readonly window?: {\n        readonly floor?: SessionLogOffsetType;\n    };\n}',
   },
   {
     name: 'SessionObserveEventRequest',
@@ -9120,7 +9152,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionPersistenceOpenOptions',
-    declaration: 'export interface SessionPersistenceOpenOptions {\n    readonly signal?: AbortSignal;\n}',
+    declaration: 'export interface SessionPersistenceOpenOptions {\n    readonly signal?: AbortSignal;\n    readonly deferEvents?: boolean;\n}',
   },
   {
     name: 'SessionPersistenceRevision',

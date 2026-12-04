@@ -8,7 +8,7 @@ import SessionStore from '@deepseek-ai/dsh-session'
 import { LlmAttemptId, ToolCallId, createMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { MessageSource } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
-import { SessionSeq } from '@deepseek-ai/dsh-session/types'
+import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { paginate } from '../src/history.ts'
 import { HistoryController } from '../src/history/controller.ts'
 import { WebController } from '../src/web/controller.ts'
@@ -1068,7 +1068,7 @@ describe('Event-capped history pages', () => {
       },
     })
 
-    const page = paginate(guarded, undefined, 500, SessionSeq(session.seq - 1), undefined, 500)
+    const page = paginate(guarded, SessionLogOffset(0), undefined, 500, SessionSeq(session.seq - 1), undefined, 500)
     expect(page.events).toHaveLength(500)
     expect(page.events[0]?.seq).toBe(floor)
     expect(page.hasMore).toBe(true)

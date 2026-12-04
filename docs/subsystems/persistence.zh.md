@@ -64,6 +64,29 @@ interface SessionHandle extends AsyncDisposable {
    */
   read(offset?: number, length?: number, options?: SessionHandleReadOptions): Promise<SessionHandleReadResult>
 
+
+  /**
+   * Read the stored log's trailing window.
+   *
+   * The returned window is the last `min(maxEvents, logLength)` events of the
+   * same contiguous, torn-tail-safe logical log {@link read} serves, so for the
+   * same stored state `events` equals `read(baseSeq, events.length)`'s events
+   * and `logLength`/`baseSeq` are the real coordinates — a caller MUST NOT
+   * infer either from the window length. A backend may implement this by
+   * decoding only the tail, or by decoding the whole log and slicing it; the
+   * result is identical, the cost is not.
+   *
+   * Backends without a tail decoder omit this member: callers treat absence as
+   * "read the full log instead". Window decoding validates the window and its
+   * coordinates, and a backend that reads only the tail may not inspect (or
+   * report) corruption earlier in the log; a full read remains the validating
+   * path.
+   * @param maxEvents - maximum window length; `0` returns an empty window with
+   *   the exact `logLength`.
+   * @param options - optional cancellation.
+   * @returns the trailing window plus its logical coordinates.
+   */
+  readTail?(maxEvents: number, options?: SessionHandleTailReadOptions): Promise<SessionHandleTailReadResult>
   /**
    * Append a contiguous batch continuing the current logical end. The first
    * event's `seq` MUST equal the stored next-seq; committed events are never

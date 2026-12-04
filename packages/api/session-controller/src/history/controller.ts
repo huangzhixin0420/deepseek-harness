@@ -17,6 +17,19 @@ import type {
   SessionAddress, SessionProjectionBaseline, SessionProjectionValues, SessionProjectionsValue, SessionWaitOutput, SessionHistoryRecord,
 } from '../types.ts'
 
+/** One passive observation request: identity, projection selection, and read window. */
+interface ObservationRequest {
+  /** Session whose exact cut is read. */
+  readonly sessionId: SessionId
+  /** Whether projections are computed for this read. */
+  readonly projection: boolean
+  /**
+   * Request a trailing window instead of the complete log; `floor` is the
+   * lowest seq the caller needs. Omit to read the complete log.
+   */
+  readonly window?: { readonly floor?: SessionLogOffset }
+}
+
 
 /** Session snapshots do not share lifetime with passive subscriptions. */
 export class HistoryController {
@@ -38,7 +51,13 @@ export class HistoryController {
   async events(request: SessionPageRequest, signal: AbortSignal): Promise<SessionEventsPage> {
     const spec = resolveHistoryRequest(request)
     try {
-      return await this.usingObservation({ sessionId: addressId(request.address), projection: request.address.kind === 'subagent' }, signal, (observation) => {
+      return await this.usingObservation({
+        sessionId: addressId(request.address),
+        projection: request.address.kind === 'subagent',
+        // The page starts at the requested cut, so the read must hold it and the
+        // scan budget below it; the reader falls back to the complete log alone.
+        ...request.beforeSeq === undefined ? {} : { window: { floor: SessionLogOffset(request.beforeSeq) } },
+      }, signal, (observation) => {
         validateObservationAddress(request.address, observation)
         return history(observation, spec)
       })
@@ -84,7 +103,7 @@ export class HistoryController {
           const cached = this.ctx.get('sessionProjectionCache')?.cachedSnapshot(stored.header)
           return { kind: 'migration-required', values: { ...cached?.values } as SessionProjectionValues }
         }
-        return await this.usingObservation({ sessionId: request.sessionId, projection: true }, signal, observation => ({
+        return await this.usingObservation({ sessionId: request.sessionId, projection: true, window: {} }, signal, observation => ({
           kind: 'sequenced' as const,
           ...projections(observation),
         }))
@@ -126,14 +145,23 @@ export class HistoryController {
   async assistantOutput(
     sessionId: SessionId, afterSeq: number, throughSeq: number, maxMessages: number, signal: AbortSignal,
   ): Promise<SessionWaitOutput> {
-    return this.usingObservation({ sessionId, projection: false }, signal, (observation) => {
+    return this.usingObservation({
+      sessionId,
+      projection: false,
+      window: { floor: SessionLogOffset(Math.max(0, afterSeq)) },
+    }, signal, (observation) => {
       if (throughSeq > observation.cursor) {
         throw new RemoteError('gateway/internal', 'Session history no longer covers the wait cursor', {})
+      }
+      // A windowed read that does not cover the committed prefix cannot answer
+      // for it; reporting fewer records than exist would be a silent truncation.
+      if (afterSeq + 1 < observation.baseSeq) {
+        throw new RemoteError('gateway/internal', 'Session history no longer covers the wait window', {})
       }
       const records: SessionHistoryRecord[] = []
       const events = observation.events
       for (let index = throughSeq; index > afterSeq; index--) {
-        const event = events[index] as SessionEvent
+        const event = events[index - observation.baseSeq] as SessionEvent
         if (event.type !== 'assistant/message' || !isAppendSurfaceEvent(event)) continue
         if (records.length === maxMessages) return { records, truncated: true }
         records.push(entryFor(event))
@@ -150,7 +178,7 @@ export class HistoryController {
    * @returns a lease the caller must dispose.
    */
   usingObservation(
-    request: { readonly sessionId: SessionId; readonly projection: boolean }, signal: AbortSignal, callback?: undefined,
+    request: ObservationRequest, signal: AbortSignal, callback?: undefined,
   ): Promise<SessionObservation>
   /**
    * Keep the borrowed lease alive until the callback settles, then dispose it.
@@ -160,16 +188,20 @@ export class HistoryController {
    * @returns the callback result; read and callback failures propagate.
    */
   usingObservation<T>(
-    request: { readonly sessionId: SessionId; readonly projection: boolean }, signal: AbortSignal,
+    request: ObservationRequest, signal: AbortSignal,
     callback: (observation: SessionObservation) => T,
   ): Promise<Awaited<T>>
   async usingObservation<T>(
-    { sessionId, projection }: { readonly sessionId: SessionId; readonly projection: boolean }, signal: AbortSignal,
+    { sessionId, projection, window }: ObservationRequest, signal: AbortSignal,
     callback?: (observation: SessionObservation) => T,
   ): Promise<SessionObservation | Awaited<T>> {
     let observation: SessionObservation
     try {
-      observation = await this.ctx.sessionQuery.observeSession(sessionId, { signal, projectionMode: projection ? 'all' : 'none' })
+      observation = await this.ctx.sessionQuery.observeSession(sessionId, {
+        signal,
+        projectionMode: projection ? 'all' : 'none',
+        ...window === undefined ? {} : { window },
+      })
     } catch (error: unknown) {
       const code = (error as { readonly code?: unknown } | null | undefined)?.code
       if (code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
@@ -218,6 +250,7 @@ export function history(observation: SessionObservation, request: Omit<SessionPa
   }
   const page = paginate(
     observation.events,
+    observation.baseSeq,
     request.beforeSeq === undefined ? undefined : SessionLogOffset(request.beforeSeq),
     request.maxMessages,
     cursor,

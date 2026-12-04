@@ -6,7 +6,7 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { agentPresetProjectionDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
-import SessionStore, { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
 import { SessionAlreadyOwnedError } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
@@ -94,6 +94,7 @@ describe('ApiSession Agent lookup and recovery', () => {
     })
     const observed = {
       source: 'prepared',
+      baseSeq: SessionLogOffset(0),
       header: meta,
       events: [],
       cursor: -1,
@@ -218,6 +219,7 @@ describe('ApiSession Agent lookup and recovery', () => {
     const meta = header('unprojected-observation')
     const observed = {
       source: 'prepared',
+      baseSeq: SessionLogOffset(0),
       header: meta,
       events: [],
       cursor: -1,

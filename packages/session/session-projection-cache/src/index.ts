@@ -85,6 +85,21 @@ export const Config: z<Config> = z.object({
   writeIntervalMs: z.natural().min(1).required(),
 })
 
+/**
+ * One identity-matched checkpoint a cold tail restore may seed from.
+ *
+ * `rows` are the stored record's own tables (empty when this lifecycle has no
+ * record), and `floor` is the seq `sessionProjections.restore` may start at —
+ * `undefined` when nothing needs folding, `0` when the caller must read the
+ * complete log instead.
+ */
+export interface ProjectionCheckpointRestore {
+  /** Version- and identity-matching rows; read-only, owned by the cache. */
+  readonly rows: ProjectionCheckpoint
+  /** Lowest seq a tail restore may start at, or `undefined` when no live unit needs folding. */
+  readonly floor: SessionLogOffset | undefined
+}
+
 /** Per-session write-behind bookkeeping (live sessions only; dropped at retire). */
 interface DirtyState {
   /** Committed events since the last durable write. */
@@ -243,6 +258,34 @@ export class SessionProjectionCache extends Service {
       // stale schema cannot make a valid Session unreadable.
       return this.ctx.sessionProjections.hydrate(session, {}, events, SessionLogOffset(0))
     }
+  }
+
+  /**
+   * The identity-matched rows a cold tail restore may seed from, plus the seq
+   * that restore may start at.
+   *
+   * The caller holds a stored header and its exact inherited cut but no
+   * decoded log prefix: it reads one stored-log suffix from persistence and
+   * folds it with `sessionProjections.restore` from {@link
+   * ProjectionCheckpointRestore.floor}. That fold is sound only while every
+   * live unit still has a version-matching row the log extends past, so the
+   * floor is the registry's own `restoreFloor` answer: `0` means some live unit
+   * must refold from the first event and the caller must fall back to a
+   * complete read, while `undefined` means no live unit needs folding at all.
+   * A lifecycle the cache never recorded has no rows, so it reads as that same
+   * fall-back. The rows are the stored record's own tables, not a copy —
+   * `restore` only reads them, and the caller must neither mutate nor retain
+   * them.
+   * @param meta - the stored session header (identity witness).
+   * @param inheritedEventCount - exact inherited prefix length of the stored log.
+   * @returns the identity-matched rows and their restore floor.
+   */
+  checkpointForRestore(
+    meta: SessionHeader,
+    inheritedEventCount: SessionLogOffset,
+  ): ProjectionCheckpointRestore {
+    const rows = this.recordFor(meta.id, identityOf(meta, inheritedEventCount))?.rows ?? {}
+    return { rows, floor: this.ctx.sessionProjections.restoreFloor(rows) }
   }
 
   /**

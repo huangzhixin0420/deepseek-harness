@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SessionLogOffset, SessionSeq, SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader, SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
 import SessionPersistence, {
   SessionPersistenceCorruptionError,
@@ -14,12 +15,20 @@ import type {
   SessionHandle,
   SessionHandleReadOptions,
   SessionHandleReadResult,
+  SessionHandleTailReadResult,
   SessionPersistenceSnapshot,
   SessionPersistenceStatOptions,
 } from '@deepseek-ai/dsh-session-persistence'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import { describe, expect, it, vi } from 'vitest'
 import { SessionObservationReader } from '../src/observation.ts'
+
+declare module '@deepseek-ai/dsh-session-projection/types' {
+  interface SessionProjectionMap {
+    /** Test-only counting unit: prompts folded through a seq. */
+    windowPrompts: number
+  }
+}
 
 function header(id: string): SessionHeader {
   return { version: SESSION_FORMAT_VERSION, id: SessionId(id), createdAt: 1, isSeeded: false, cwd: '/workspace' }
@@ -49,12 +58,16 @@ interface StoredEntry {
   header: SessionHeader
   events: SessionEvent[]
   revision: string
+  /** Header-only format classification served by `stat`. */
+  formatStatus?: 'current' | 'migration-required'
 }
 
 interface StubCounters {
   stat: number
   open: number
   read: number
+  readTail: number
+  deferredOpen: number
 }
 
 interface StubHooks {
@@ -68,6 +81,12 @@ interface StubHooks {
   readFailure?: unknown
   /** Replaces the stat result. */
   statFailure?: unknown
+  /** Replaces the tail read result for every open handle. */
+  readTailFailure?: unknown
+  /** Omits `readTail` from the handle, as a backend without a tail decoder does. */
+  omitReadTail?: boolean
+  /** Intercepts every tail read for assertions before it resolves. */
+  onReadTail?: (maxEvents: number) => void
 }
 
 /** Object-stub persistence: only the members the observation reader touches. */
@@ -93,10 +112,16 @@ function stubPersistence(
     return Promise.resolve({
       header: structuredClone(entry.header),
       revision: SessionPersistenceRevision(entry.revision),
+      ...entry.formatStatus === undefined ? {} : { formatStatus: entry.formatStatus },
     })
   }
-  const open = (id: SessionIdType, access: SessionAccess): Promise<SessionHandle> => {
+  const open = (
+    id: SessionIdType,
+    access: SessionAccess,
+    options?: { readonly deferEvents?: boolean; readonly signal?: AbortSignal },
+  ): Promise<SessionHandle> => {
     counters.open += 1
+    if (options?.deferEvents === true) counters.deferredOpen += 1
     const entry = store.get(id)
     if (entry === undefined) return Promise.reject(new SessionPersistenceNotFoundError(id))
     const handle: SessionHandle = {
@@ -119,6 +144,24 @@ function stubPersistence(
         const events = structuredClone(entry.events)
         hooks.onReadResult?.(events)
         return Promise.resolve({ eventState: 'detached', events })
+      },
+      ...hooks.omitReadTail === true ? {} : {
+        readTail: (maxEvents: number): Promise<SessionHandleTailReadResult> => {
+          counters.readTail += 1
+          hooks.onReadTail?.(maxEvents)
+          if (hooks.readTailFailure !== undefined) {
+            // oxlint-disable-next-line typescript/prefer-promise-reject-errors
+            return Promise.reject(hooks.readTailFailure)
+          }
+          const logLength = entry.events.length
+          const start = Math.max(0, logLength - maxEvents)
+          return Promise.resolve({
+            eventState: 'detached',
+            events: structuredClone(entry.events.slice(start)),
+            logLength: SessionLogOffset(logLength),
+            baseSeq: SessionLogOffset(start),
+          })
+        },
       },
       append: () => Promise.reject(new SessionReadOnlyError(id, 'append')),
       flush: () => Promise.reject(new SessionReadOnlyError(id, 'flush')),
@@ -219,7 +262,7 @@ describe('SessionObservationReader cold path', () => {
     const ctx = await readerContext()
     const meta = header('interrupted-cold')
     const store = new Map([[meta.id, { header: meta, events: interruptedLog('crashed'), revision: 'r1' }]])
-    const counters = { stat: 0, open: 0, read: 0 }
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     let restoredSource: SessionEvent[] | undefined
     ctx.provide('sessionPersistence', stubPersistence(store, counters, {
       onReadResult: (events) => { restoredSource = events },
@@ -246,7 +289,7 @@ describe('SessionObservationReader cold path', () => {
     const ctx = await readerContext()
     const meta = header('empty-cold')
     const store = new Map([[meta.id, { header: meta, events: [], revision: 'r1' }]])
-    ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0 }))
+    ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }))
 
     using observed = await new SessionObservationReader(ctx).read(meta.id, { projectionMode: 'none' })
 
@@ -259,7 +302,7 @@ describe('SessionObservationReader cold path', () => {
     const ctx = await readerContext()
     const meta = header('prepared-leases')
     const store = new Map([[meta.id, { header: meta, events: [messageEvent(0, 'kept')], revision: 'r1' }]])
-    const counters = { stat: 0, open: 0, read: 0 }
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     ctx.provide('sessionPersistence', stubPersistence(store, counters))
     const reader = new SessionObservationReader(ctx)
     const observed = await reader.read(meta.id, { projectionMode: 'none' })
@@ -276,14 +319,14 @@ describe('SessionObservationReader cold path', () => {
     const ctx = await readerContext()
     const meta = header('cache-hit')
     const store = new Map([[meta.id, { header: meta, events: [messageEvent(0, 'stable')], revision: 'r1' }]])
-    const counters = { stat: 0, open: 0, read: 0 }
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     ctx.provide('sessionPersistence', stubPersistence(store, counters))
     const reader = new SessionObservationReader(ctx)
 
     using first = await reader.read(meta.id, { projectionMode: 'none' })
     using second = await reader.read(meta.id, { projectionMode: 'none' })
 
-    expect(counters).toEqual({ stat: 2, open: 1, read: 1 })
+    expect(counters).toEqual({ stat: 2, open: 1, read: 1, readTail: 0, deferredOpen: 0 })
     expect(second.events).toBe(first.events)
     await ctx.fiber.dispose()
   })
@@ -293,7 +336,7 @@ describe('SessionObservationReader cold path', () => {
     const meta = header('cache-stale')
     const entry = { header: meta, events: [messageEvent(0, 'old')], revision: 'r1' }
     const store = new Map([[meta.id, entry]])
-    const counters = { stat: 0, open: 0, read: 0 }
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     ctx.provide('sessionPersistence', stubPersistence(store, counters))
     const reader = new SessionObservationReader(ctx)
 
@@ -302,7 +345,7 @@ describe('SessionObservationReader cold path', () => {
     entry.revision = 'r2'
     using second = await reader.read(meta.id, { projectionMode: 'none' })
 
-    expect(counters).toEqual({ stat: 2, open: 2, read: 2 })
+    expect(counters).toEqual({ stat: 2, open: 2, read: 2, readTail: 0, deferredOpen: 0 })
     expect(first.cursor).toBe(0)
     expect(second.cursor).toBe(1)
     expect(second.revision).toBe(SessionPersistenceRevision('r2'))
@@ -317,7 +360,7 @@ describe('SessionObservationReader cold path', () => {
       [a.id, { header: a, events: [messageEvent(0, 'a')], revision: 'ra' }],
       [b.id, { header: b, events: [messageEvent(0, 'b')], revision: 'rb' }],
     ])
-    const counters = { stat: 0, open: 0, read: 0 }
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     ctx.provide('sessionPersistence', stubPersistence(store, counters))
     const reader = new SessionObservationReader(ctx, 1)
 
@@ -344,7 +387,7 @@ describe('SessionObservationReader cold path', () => {
       [b.id, { header: b, events: [messageEvent(0, 'b')], revision: 'rb' }],
       [c.id, { header: c, events: [messageEvent(0, 'c')], revision: 'rc' }],
     ])
-    const counters = { stat: 0, open: 0, read: 0 }
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     ctx.provide('sessionPersistence', stubPersistence(store, counters))
     const reader = new SessionObservationReader(ctx, 1)
 
@@ -378,7 +421,7 @@ describe('SessionObservationReader cold path', () => {
       [a.id, { header: a, events: [messageEvent(0, 'a')], revision: 'ra' }],
       [b.id, { header: b, events: [messageEvent(0, 'b')], revision: 'rb' }],
     ])
-    const counters = { stat: 0, open: 0, read: 0 }
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     ctx.provide('sessionPersistence', stubPersistence(store, counters))
     const reader = new SessionObservationReader(ctx, 1)
 
@@ -409,7 +452,7 @@ describe('SessionObservationReader cold path', () => {
       [b.id, { header: b, events: [messageEvent(0, 'b')], revision: 'rb' }],
       [c.id, { header: c, events: [messageEvent(0, 'c')], revision: 'rc' }],
     ])
-    const counters = { stat: 0, open: 0, read: 0 }
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     ctx.provide('sessionPersistence', stubPersistence(store, counters))
     const reader = new SessionObservationReader(ctx, 1)
 
@@ -440,7 +483,7 @@ describe('SessionObservationReader cold path', () => {
       [b.id, { header: b, events: [messageEvent(0, 'b')], revision: 'rb' }],
       [c.id, { header: c, events: [messageEvent(0, 'c')], revision: 'rc' }],
     ])
-    const counters = { stat: 0, open: 0, read: 0 }
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     ctx.provide('sessionPersistence', stubPersistence(store, counters))
     const reader = new SessionObservationReader(ctx, 2)
     const readOnce = async (id: SessionIdType): Promise<void> => {
@@ -540,7 +583,7 @@ describe('SessionObservationReader cold path', () => {
     const ctx = await readerContext()
     const meta = header('attached-during-read')
     const store = new Map([[meta.id, { header: meta, events: [messageEvent(0, 'stale')], revision: 'r1' }]])
-    const counters = { stat: 0, open: 0, read: 0 }
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     ctx.provide('sessionPersistence', stubPersistence(store, counters, {
       onRead: () => {
         ctx.sessions.create(meta.id, {
@@ -559,7 +602,7 @@ describe('SessionObservationReader cold path', () => {
     const ctx = await readerContext()
     const meta = header('attached-during-stat')
     const store = new Map([[meta.id, { header: meta, events: [messageEvent(0, 'stale')], revision: 'r1' }]])
-    const counters = { stat: 0, open: 0, read: 0 }
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     ctx.provide('sessionPersistence', stubPersistence(store, counters, {
       onStat: () => {
         ctx.sessions.create(meta.id, {
@@ -579,7 +622,7 @@ describe('SessionObservationReader cold path', () => {
     const ctx = await readerContext()
     const meta = header('prepare-collision')
     const store = new Map([[meta.id, { header: meta, events: [messageEvent(0, 'stale')], revision: 'r1' }]])
-    const counters = { stat: 0, open: 0, read: 0 }
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     ctx.provide('sessionPersistence', stubPersistence(store, counters))
     vi.spyOn(ctx.sessions, 'prepare').mockImplementationOnce(() => {
       // A racing owner claims the id between the reader's live check and its
@@ -602,7 +645,7 @@ describe('SessionObservationReader cold path', () => {
       events: [{ ...messageEvent(0, 'gap'), seq: SessionSeq(5) }],
       revision: 'r1',
     }]])
-    ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0 }))
+    ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }))
 
     await expect(new SessionObservationReader(ctx).read(meta.id)).rejects.toMatchObject({
       code: 'SESSION_QUERY_CORRUPT_SESSION',
@@ -614,7 +657,7 @@ describe('SessionObservationReader cold path', () => {
   it('maps stat absence, open not-found, corruption, and non-Error rejections', async () => {
     const ctx = await readerContext()
     const meta = header('failure-taxonomy')
-    const counters = { stat: 0, open: 0, read: 0 }
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     const store = new Map<SessionIdType, StoredEntry>()
     const hooks: StubHooks = {}
     ctx.provide('sessionPersistence', stubPersistence(store, counters, hooks))
@@ -661,7 +704,7 @@ describe('SessionObservationReader cold path', () => {
       events: [messageEvent(0, 'other')],
       revision: 'r1',
     }]])
-    ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0 }))
+    ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }))
 
     await expect(new SessionObservationReader(ctx).read(meta.id)).rejects.toMatchObject({
       code: 'SESSION_QUERY_SOURCE_CONFLICT',
@@ -673,7 +716,7 @@ describe('SessionObservationReader cold path', () => {
     const ctx = await readerContext()
     const meta = header('aborted-cold')
     const store = new Map([[meta.id, { header: meta, events: [messageEvent(0, 'slow')], revision: 'r1' }]])
-    const counters = { stat: 0, open: 0, read: 0 }
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     const hooks: StubHooks = {}
     ctx.provide('sessionPersistence', stubPersistence(store, counters, hooks))
     const reader = new SessionObservationReader(ctx)
@@ -729,7 +772,7 @@ describe('SessionObservationReader cold path', () => {
     const ctx = await readerContext()
     const meta = header('read-failed')
     const store = new Map([[meta.id, { header: meta, events: [messageEvent(0, 'x')], revision: 'r1' }]])
-    ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0 }, {
+    ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }, {
       readFailure: new Error('disk detached'),
     }))
 
@@ -747,7 +790,7 @@ describe('SessionObservationReader cold projections', () => {
     await ctx.plugin(SessionProjectionRegistry)
     const meta = header('cold-registry')
     const store = new Map([[meta.id, { header: meta, events: [messageEvent(0, 'projected')], revision: 'r1' }]])
-    ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0 }))
+    ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }))
 
     using observed = await new SessionObservationReader(ctx).read(meta.id)
 
@@ -761,7 +804,7 @@ describe('SessionObservationReader cold projections', () => {
     await ctx.plugin(SessionProjectionRegistry)
     const meta = header('cold-cache')
     const store = new Map([[meta.id, { header: meta, events: [messageEvent(0, 'cached')], revision: 'r1' }]])
-    ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0 }))
+    ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }))
     const snapshot = { asOfSeq: 0, values: {} }
     const hydratePrepared = vi.fn().mockReturnValue(snapshot)
     ctx.provide('sessionProjectionCache', { hydratePrepared } as never)
@@ -778,7 +821,7 @@ describe('SessionObservationReader cold projections', () => {
     await ctx.plugin(SessionProjectionRegistry)
     const meta = header('cold-projection-failure')
     const store = new Map([[meta.id, { header: meta, events: [messageEvent(0, 'broken')], revision: 'r1' }]])
-    ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0 }))
+    ctx.provide('sessionPersistence', stubPersistence(store, { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }))
     vi.spyOn(ctx.sessionProjections, 'hydrate').mockImplementation(() => {
       throw new Error('hydration failed')
     })
@@ -802,7 +845,7 @@ describe('domain inspection', () => {
       })
       const meta = header('inspect-cold')
       const store = new Map([[meta.id, { header: meta, events: [messageEvent(0, 'first')], revision: 'r1' }]])
-      const counters = { stat: 0, open: 0, read: 0 }
+      const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
       ctx.provide('sessionPersistence', stubPersistence(store, counters))
       const reader = new SessionObservationReader(ctx, 1)
       expect(await reader.inspect(meta.id, session => ({ id: session.id, count: count.stateOf(session) })))
@@ -824,7 +867,7 @@ describe('domain inspection', () => {
       const first = header('inspect-first')
       const second = header('inspect-second')
       const store = new Map([first, second].map(meta => [meta.id, { header: meta, events: [], revision: 'r1' }]))
-      const counters = { stat: 0, open: 0, read: 0 }
+      const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
       ctx.provide('sessionPersistence', stubPersistence(store, counters))
       const reader = new SessionObservationReader(ctx, 1)
       const result = reader.inspect(first.id, (session) => {
@@ -855,5 +898,194 @@ describe('domain inspection', () => {
       expect(await reader.inspect(session.id, current => current.id)).toBe(session.id)
       expect(await reader.inspect(session.id, current => current.seq)).toBe(0)
     } finally { await ctx.fiber.dispose() }
+  })
+})
+
+/** A balanced multi-turn conversation: `turn/start`, one prompt, `turn/end` per turn. */
+function conversationLog(turns: number): SessionEvent[] {
+  const events: SessionEvent[] = []
+  for (let turn = 0; turn < turns; turn++) {
+    events.push({ type: 'turn/start', seq: SessionSeq(events.length), time: events.length + 1, data: { turn } })
+    events.push(messageEvent(events.length, `prompt ${turn}`))
+    events.push({
+      type: 'turn/end',
+      seq: SessionSeq(events.length),
+      time: events.length + 1,
+      data: { turn, reason: { kind: 'completed' } },
+    })
+  }
+  return events
+}
+
+/** Prompts folded through `throughSeq`, the value a checkpoint row at that seq carries. */
+function promptsThrough(events: readonly SessionEvent[], throughSeq: number): number {
+  return events.filter(event => event.seq <= throughSeq && event.type === 'user/message').length
+}
+
+/** A checkpoint row set that folds exactly like the complete log for {@link countingUnit}. */
+function checkpointAt(events: readonly SessionEvent[], seq: number): { rows: Record<string, unknown>; floor: SessionLogOffset } {
+  return {
+    rows: { windowPrompts: { ver: 1, seq: SessionLogOffset(seq), val: promptsThrough(events, seq) } },
+    floor: SessionLogOffset(seq),
+  }
+}
+
+describe('SessionObservationReader trailing window', () => {
+  it('serves the same cut as the complete read without preparing a Session or reading the whole log', async () => {
+    const ctx = await readerContext()
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.sessionProjections.register({
+      key: 'windowPrompts',
+      stateVersion: 1,
+      stateSchema: z.number(),
+      init: () => 0,
+      apply: (state, event) => event.type === 'user/message' ? state + 1 : state,
+      wire: { viewSchema: z.number(), view: state => state },
+    })
+    const meta = header('window-equal')
+    // Longer than the default 500-event window so the cut really starts mid-log.
+    const events = conversationLog(300)
+    const store = new Map([[meta.id, { header: meta, events, revision: 'r1' }]])
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
+    ctx.provide('sessionPersistence', stubPersistence(store, counters))
+    const baseSeq = events.length - 500
+    ctx.provide('sessionProjectionCache', {
+      checkpointForRestore: vi.fn().mockReturnValue(checkpointAt(events, baseSeq)),
+      // The complete path folds from `init` here, so both cuts must agree.
+      hydratePrepared: (session: Session, log: readonly SessionEvent[]) =>
+        ctx.sessionProjections.hydrate(session, {}, log, SessionLogOffset(0)),
+    } as never)
+    const reader = new SessionObservationReader(ctx)
+
+    using full = await reader.read(meta.id)
+    expect(full.source).toBe('prepared')
+    const readsAfterFull = counters.read
+    const prepare = vi.spyOn(ctx.sessions, 'prepare')
+
+    using windowed = await reader.read(meta.id, { window: {} })
+
+    expect(windowed.source).toBe('window')
+    expect(prepare).not.toHaveBeenCalled()
+    expect(counters.read).toBe(readsAfterFull)
+    expect(counters.readTail).toBe(1)
+    expect(counters.deferredOpen).toBe(1)
+    expect(windowed.baseSeq).toBe(SessionLogOffset(baseSeq))
+    expect(windowed.cursor).toBe(full.cursor)
+    expect(windowed.events).toEqual(full.events.slice(baseSeq))
+    expect(windowed.projections?.values).toEqual(full.projections?.values)
+    expect(windowed.projections?.asOfSeq).toBe(full.projections?.asOfSeq)
+    expect(ctx.sessions.get(meta.id)).toBeUndefined()
+    await ctx.fiber.dispose()
+  })
+
+  it('falls back to the complete read when a live unit has no usable checkpoint row', async () => {
+    const ctx = await readerContext()
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.sessionProjections.register({
+      key: 'windowPrompts',
+      stateVersion: 1,
+      stateSchema: z.number(),
+      init: () => 0,
+      apply: state => state,
+      wire: { viewSchema: z.number(), view: state => state },
+    })
+    const meta = header('window-no-checkpoint')
+    const store = new Map([[meta.id, { header: meta, events: conversationLog(10), revision: 'r1' }]])
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
+    ctx.provide('sessionPersistence', stubPersistence(store, counters))
+    ctx.provide('sessionProjectionCache', {
+      checkpointForRestore: vi.fn().mockReturnValue({ rows: {}, floor: SessionLogOffset(0) }),
+      hydratePrepared: () => ({ asOfSeq: -1, values: {} }),
+    } as never)
+
+    using observed = await new SessionObservationReader(ctx).read(meta.id, { window: {} })
+
+    expect(observed.source).toBe('prepared')
+    expect(observed.baseSeq).toBe(SessionLogOffset(0))
+    expect(counters.read).toBe(1)
+    expect(counters.readTail).toBe(0)
+    await ctx.fiber.dispose()
+  })
+
+  it('widens the window to reach a checkpoint floor below the default budget', async () => {
+    const ctx = await readerContext()
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.sessionProjections.register({
+      key: 'windowPrompts',
+      stateVersion: 1,
+      stateSchema: z.number(),
+      init: () => 0,
+      apply: (state, event) => event.type === 'user/message' ? state + 1 : state,
+      wire: { viewSchema: z.number(), view: state => state },
+    })
+    const meta = header('window-widen')
+    const events = conversationLog(40)
+    const budgets: number[] = []
+    const store = new Map([[meta.id, { header: meta, events, revision: 'r1' }]])
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
+    ctx.provide('sessionPersistence', stubPersistence(store, counters, { onReadTail: budget => budgets.push(budget) }))
+    const floor = events.length - 24
+    ctx.provide('sessionProjectionCache', {
+      checkpointForRestore: vi.fn().mockReturnValue(checkpointAt(events, floor)),
+    } as never)
+    const reader = new SessionObservationReader(ctx, 5, 10)
+    const handleReads = counters.read
+
+    using observed = await reader.read(meta.id, { window: {} })
+
+    expect(observed.source).toBe('window')
+    expect(budgets).toEqual([10, 24])
+    expect(counters.readTail).toBe(2)
+    expect(counters.read).toBe(handleReads)
+    expect(observed.baseSeq).toBe(SessionLogOffset(floor))
+    expect(observed.events).toHaveLength(floor === 0 ? events.length : events.length - floor)
+    expect(observed.cursor).toBe(SessionSeq(events.length - 1))
+    await ctx.fiber.dispose()
+  })
+
+  it('falls back when the stored tail would need synthetic closers', async () => {
+    const ctx = await readerContext()
+    await ctx.plugin(SessionProjectionRegistry)
+    const meta = header('window-open-turn')
+    const events: SessionEvent[] = [...conversationLog(9), { type: 'turn/start', seq: SessionSeq(27), time: 29, data: { turn: 9 } }]
+    const store = new Map([[meta.id, { header: meta, events, revision: 'r1' }]])
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
+    ctx.provide('sessionPersistence', stubPersistence(store, counters))
+
+    using observed = await new SessionObservationReader(ctx).read(meta.id, { window: {} })
+
+    expect(observed.source).toBe('prepared')
+    // The complete path balances the interrupted turn in memory.
+    expect(observed.events.at(-1)?.type).toBe('turn/end')
+    await ctx.fiber.dispose()
+  })
+
+  it('falls back for a historical generation, a seeded fork, and a backend without a tail decoder', async () => {
+    const ctx = await readerContext()
+    const legacy = header('window-legacy')
+    const seeded = { ...header('window-seeded'), isSeeded: true }
+    const plain = header('window-plain')
+    const store = new Map([
+      [legacy.id, { header: legacy, events: conversationLog(4), revision: 'r1', formatStatus: 'migration-required' as const }],
+      [seeded.id, { header: seeded, events: conversationLog(4), revision: 'r1' }],
+      [plain.id, { header: plain, events: conversationLog(4), revision: 'r1' }],
+    ])
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
+    ctx.provide('sessionPersistence', stubPersistence(store, counters, { omitReadTail: true }))
+    const reader = new SessionObservationReader(ctx)
+
+    using legacyCut = await reader.read(legacy.id, { window: {} })
+    expect(legacyCut.source).toBe('prepared')
+    expect(counters.deferredOpen).toBe(0)
+
+    using seededCut = await reader.read(seeded.id, { window: {} })
+    expect(seededCut.source).toBe('prepared')
+    expect(counters.deferredOpen).toBe(0)
+
+    // No tail decoder: the deferred open happens but the window cannot be served.
+    using plainCut = await reader.read(plain.id, { window: {} })
+    expect(plainCut.source).toBe('prepared')
+    expect(counters.readTail).toBe(0)
+    await ctx.fiber.dispose()
   })
 })

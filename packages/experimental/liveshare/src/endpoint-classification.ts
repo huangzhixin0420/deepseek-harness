@@ -50,6 +50,7 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'session/list': 'reader-session-read', // the page lists Sessions (also granted globally)
   'goals/get': 'reader-session-read', // the page reads the goal of a visible Session
   'session/attachment': 'reader-session-read', // the page reads an attachment of a visible Session
+  'session/activate': 'reader-session-read', // the page activates a visible Session it follows
   'session/follow': 'reader-session-read', // the page follows a visible Session
   'session/page': 'reader-session-read', // the page reads a visible Session page
   'session/projections': 'reader-session-read', // the page reads visible Session projections

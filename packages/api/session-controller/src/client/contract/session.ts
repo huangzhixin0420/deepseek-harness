@@ -164,6 +164,14 @@ export interface ISession {
    * @returns the admission result, or the Remote face's error branch.
    */
   command(line: string): Promise<RemoteResult<{ matched: boolean }>>
+  /**
+   * Ask the Host to activate this session in the background once its opening
+   * snapshot is on screen. Idempotent per Session stream: reopens reuse the
+   * request and a direct-subagent transport never asks. The request returns
+   * immediately; a refusal or transport failure is contained and reported by
+   * the stream and never surfaces here.
+   */
+  activate(): void
 }
 
 /**

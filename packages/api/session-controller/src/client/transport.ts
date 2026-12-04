@@ -1,7 +1,7 @@
 /** Session-specific adapters for Gateway-owned Remote stream lifecycles. */
 
 import type {} from '@deepseek-ai/dsh-api-session-controller/remote'
-import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import { RemoteError, type RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import {
   RemoteJournalStream,
   RemoteSnapshotStream,
@@ -11,6 +11,7 @@ import {
   type RemoteJournalFrame,
 } from '@deepseek-ai/dsh-api-gateway/client'
 import type {
+  SessionActivateValue,
   SessionAddress,
   SessionAssistantStreamBaseline,
   SessionAssistantStreamFrame,
@@ -133,7 +134,7 @@ export function createSessionControlStream(
   })
 }
 
-/** Gateway-owned event journal bound to one ordinary or direct-subagent Session address. */
+/** One addressed event journal that activates its opening once, on explicit request. */
 export class SessionEventStream extends RemoteJournalStream<
   SessionJournalPage,
   SessionHistoryRecord,
@@ -141,6 +142,9 @@ export class SessionEventStream extends RemoteJournalStream<
   ClientSessionPageRequest,
   SessionAssistantStreamFrame
 > {
+  /** Set once this stream requested activation; reconnects and repeated calls reuse it. */
+  private activationRequested = false
+
   /**
    * @param remote - generated Session namespace and Gateway stream factory.
    * @param address - durable ordinary-Session or direct-subagent address.
@@ -178,7 +182,6 @@ export class SessionEventStream extends RemoteJournalStream<
     let assistantRevision: number | undefined
     for await (const frame of this.remote.session.follow({
       address: this.address,
-      activate: true,
       assistantStream: true,
       ...this.repairRequest(request),
     }, signal)) {
@@ -218,6 +221,37 @@ export class SessionEventStream extends RemoteJournalStream<
       assertSessionWireEvent(frame.event)
       yield { type: 'entry', entry: frame }
     }
+  }
+
+  /**
+   * Ask the Host to activate this address once, in the background.
+   *
+   * Callers invoke it after the opening snapshot reached their consumer, so
+   * activation never precedes the journal a consumer renders. The request is
+   * idempotent per stream: reconnects reopen follow on the same stream and
+   * repeated calls reuse the first request. A direct subagent address never
+   * asks. A refused or failed request is contained here — it is reported and
+   * released for a later call, never published as a journal failure.
+   */
+  activate(): void {
+    if (this.activationRequested || this.address.kind === 'subagent') return
+    this.activationRequested = true
+    void this.remote.session.activate({ address: this.address }, this.signal).then(
+      (result: RemoteResult<SessionActivateValue>) => { this.settleActivation(result.ok ? undefined : result.error) },
+      (error: unknown) => { this.settleActivation(error) },
+    )
+  }
+
+  /**
+   * Contain one activation outcome: a failure is released for a later call and
+   * is reported unless it is this stream's own teardown.
+   * @param failure - refusal or rejection, or undefined when activation was admitted.
+   */
+  private settleActivation(failure: unknown): void {
+    if (failure === undefined) return
+    this.activationRequested = false
+    if (this.signal.aborted) return
+    console.error('[session-controller] Session activation failed:', failure)
   }
 
   /** @inheritdoc */

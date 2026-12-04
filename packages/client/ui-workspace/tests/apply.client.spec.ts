@@ -240,7 +240,7 @@ describe('ui-workspace apply', () => {
   })
 
   it('keeps recent Sessions beside the main view under the configured limit', async () => {
-    expect(Config({}).recentSessionLimit).toBe(2)
+    expect(Config({}).recentSessionLimit).toBe(6)
     expect(Config({ recentSessionLimit: 0 }).recentSessionLimit).toBe(0)
 
     const recent = await bench()

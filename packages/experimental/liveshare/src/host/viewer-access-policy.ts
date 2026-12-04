@@ -124,6 +124,7 @@ const VIEWER_SESSION_READ_ROLE: RemoteAccessRole<'session'> = {
     'commands/list',
     'fileUploads/upload',
     'goals/get',
+    'session/activate',
     'session/attachment',
     'session/control',
     'session/events',

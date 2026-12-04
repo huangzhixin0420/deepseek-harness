@@ -91,12 +91,14 @@ function controllers(
   return { history, web: new WebController(ctx, history, promote) }
 }
 
-async function setup(): Promise<{ ctx: Context; history: HistoryController; web: WebController }> {
+async function setup(
+  promote?: (observation: SessionObservation) => void,
+): Promise<{ ctx: Context; history: HistoryController; web: WebController }> {
   const ctx = new Context()
   await ctx.plugin(SessionStore)
   installSessionReadTestServices(ctx)
   await ctx.sessionProjections.register(subagentIdentityProjectionDefinition)
-  return { ctx, ...controllers(ctx) }
+  return { ctx, ...controllers(ctx, promote) }
 }
 
 describe('Session history and Web follow', () => {
@@ -247,6 +249,7 @@ describe('Session history and Web follow', () => {
     const attached = ctx.sessions.create(sessionId, { meta: header, seed: [event('fixture/seed', SessionSeq(0))] })
     observed.resolve({
       source: 'live',
+      baseSeq: SessionLogOffset(0),
       header: attached.header,
       events: attached.snapshotEvents(),
       cursor: attached.seq - 1,
@@ -391,6 +394,7 @@ describe('Session history and Web follow', () => {
     ctx.provide('sessionQuery', {
       observeSession: () => Promise.resolve({
         source: 'live',
+        baseSeq: SessionLogOffset(0),
         header: meta,
         inheritedEventCount: SessionLogOffset(0),
         events: [],
@@ -419,6 +423,7 @@ describe('Session history and Web follow', () => {
     const disposeSource = vi.fn()
     const source: SessionObservation = {
       source: 'prepared',
+      baseSeq: SessionLogOffset(0),
       header,
       inheritedEventCount: SessionLogOffset(0),
       events: [],
@@ -450,6 +455,7 @@ describe('Session history and Web follow', () => {
     const disposed: string[] = []
     const promotion: SessionObservation = {
       source: 'prepared',
+      baseSeq: SessionLogOffset(0),
       header,
       inheritedEventCount: SessionLogOffset(0),
       events: [],
@@ -458,10 +464,16 @@ describe('Session history and Web follow', () => {
       retain: vi.fn(),
       [Symbol.dispose]: () => { disposed.push('promotion') },
     }
+    let sourceDisposed = false
     const source: SessionObservation = {
       ...promotion,
       retain: () => promotion,
-      [Symbol.dispose]: () => { disposed.push('source') },
+      // A `using` scope disposes again after the explicit handoff, as a real lease tolerates.
+      [Symbol.dispose]: () => {
+        if (sourceDisposed) return
+        sourceDisposed = true
+        disposed.push('source')
+      },
     }
     ctx.provide('sessionQuery', { observeSession: () => Promise.resolve(source) } as never)
     const promote = vi.fn((observation: SessionObservation) => { observation[Symbol.dispose]() })
@@ -470,8 +482,9 @@ describe('Session history and Web follow', () => {
       [Symbol.asyncIterator]()
     await expect(iterator.next()).resolves.toMatchObject({ value: { type: 'snapshot' } })
     await iterator.return?.(undefined)
+    // The lease was retained and handed over before the opening frame left this generator.
     expect(promote).toHaveBeenCalledOnce()
-    expect(disposed).toContain('promotion')
+    expect(disposed).toEqual(['source', 'promotion'])
     await ctx.fiber.dispose()
   })
 
@@ -482,7 +495,7 @@ describe('Session history and Web follow', () => {
     const meta = { version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace' }
     const disposePromotion = vi.fn()
     const promotion = {
-      source: 'prepared', header: meta, events: [], cursor: -1,
+      source: 'prepared', header: meta, baseSeq: SessionLogOffset(0), events: [], cursor: -1,
       projections: { asOfSeq: -1, values: {} },
       retain: vi.fn(), [Symbol.dispose]: disposePromotion,
     } as unknown as SessionObservation
@@ -500,6 +513,150 @@ describe('Session history and Web follow', () => {
 
     await expect(iterator.next()).rejects.toThrow('activation failed')
     expect(disposePromotion).toHaveBeenCalledOnce()
+    await ctx.fiber.dispose()
+  })
+
+  it('activates a cold Session in the background and returns its admission receipt', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    const sessionId = SessionId('activate-cold')
+    const header: SessionHeader = {
+      version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace', isSeeded: false,
+    }
+    const disposed: string[] = []
+    const promotion: SessionObservation = {
+      source: 'prepared',
+      baseSeq: SessionLogOffset(0),
+      header,
+      inheritedEventCount: SessionLogOffset(0),
+      events: [],
+      cursor: -1,
+      projections: { asOfSeq: -1, values: {} },
+      retain: vi.fn(),
+      [Symbol.dispose]: () => { disposed.push('promotion') },
+    }
+    let sourceDisposed = false
+    const source: SessionObservation = {
+      ...promotion,
+      retain: () => promotion,
+      // A `using` scope disposes again after the explicit handoff, as a real lease tolerates.
+      [Symbol.dispose]: () => {
+        if (sourceDisposed) return
+        sourceDisposed = true
+        disposed.push('source')
+      },
+    }
+    const observe = vi.fn(() => Promise.resolve(source))
+    ctx.provide('sessionQuery', { observeSession: observe } as never)
+    const promote = vi.fn((observation: SessionObservation) => { observation[Symbol.dispose]() })
+    const { web } = controllers(ctx, promote)
+    const abort = new AbortController()
+
+    await expect(web.activate({ address: { kind: 'session', sessionId } }, abort.signal))
+      .resolves.toEqual({ accepted: true })
+    expect(promote).toHaveBeenCalledOnce()
+    expect(disposed).toEqual(['source', 'promotion'])
+    // Agent resume composes from the projected preset, so activation reads every projection.
+    expect(observe).toHaveBeenCalledWith(sessionId, {
+      signal: abort.signal, projectionMode: 'all', window: {},
+    })
+    await ctx.fiber.dispose()
+  })
+
+  it('does not activate a Session that is already live', async () => {
+    const promote = vi.fn()
+    const { ctx, web } = await setup(promote)
+    const session = ctx.sessions.create(SessionId('activate-live'), { meta: { cwd: '/workspace' } })
+
+    await expect(web.activate({ address: { kind: 'session', sessionId: session.id } }, signal()))
+      .resolves.toEqual({ accepted: true })
+    expect(promote).not.toHaveBeenCalled()
+    await ctx.fiber.dispose()
+  })
+
+  it('never activates a direct subagent Session', async () => {
+    const promote = vi.fn()
+    const { ctx, web } = await setup(promote)
+    const parentSessionId = SessionId('activate-parent')
+    const childSessionId = SessionId('activate-child')
+    ctx.sessions.create(parentSessionId, { meta: { cwd: '/workspace' } })
+    const child = ctx.sessions.create(childSessionId, {
+      meta: { cwd: '/workspace', origin: 'subagent', parentSession: parentSessionId },
+    })
+    child.append('subagent/descriptor', snapshotSubagentDescriptor({
+      mode: 'continuable', provider: 'test', label: 'child',
+    }))
+
+    await expect(web.activate({
+      address: { kind: 'subagent', parentSessionId, childSessionId, mode: 'continuable' },
+    }, signal())).resolves.toEqual({ accepted: true })
+    expect(promote).not.toHaveBeenCalled()
+    await ctx.fiber.dispose()
+  })
+
+  it('refuses an absent Session and an address that contradicts its origin', async () => {
+    const promote = vi.fn()
+    const { ctx, web } = await setup(promote)
+    await expect(web.activate({
+      address: { kind: 'session', sessionId: SessionId('activate-missing') },
+    }, signal())).rejects.toMatchObject({ code: 'session/not-found' })
+    await expect(web.activate({
+      address: {
+        kind: 'subagent',
+        parentSessionId: SessionId('activate-parent'),
+        childSessionId: SessionId('activate-missing-child'),
+        mode: 'continuable',
+      },
+    }, signal())).rejects.toMatchObject({ code: 'subagent/not-found' })
+
+    const child = ctx.sessions.create(SessionId('activate-owned-child'), {
+      meta: { cwd: '/workspace', origin: 'subagent', parentSession: SessionId('activate-owner') },
+    })
+    await expect(web.activate({
+      address: { kind: 'session', sessionId: child.id },
+    }, signal())).rejects.toMatchObject({ code: 'session/agent-busy' })
+    expect(promote).not.toHaveBeenCalled()
+    await ctx.fiber.dispose()
+  })
+
+  it('disposes the activation lease when promotion rejects synchronously', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    const sessionId = SessionId('activate-promotion-failure')
+    const header: SessionHeader = {
+      version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace', isSeeded: false,
+    }
+    const disposePromotion = vi.fn()
+    const disposeSource = vi.fn()
+    const promotion = {
+      source: 'prepared',
+      baseSeq: SessionLogOffset(0),
+      header,
+      inheritedEventCount: SessionLogOffset(0),
+      events: [],
+      cursor: -1,
+      projections: { asOfSeq: -1, values: {} },
+      retain: vi.fn(),
+      [Symbol.dispose]: disposePromotion,
+    } as unknown as SessionObservation
+    let sourceDisposed = false
+    const source = {
+      ...promotion,
+      retain: () => promotion,
+      // A `using` scope disposes again after the explicit handoff, as a real lease tolerates.
+      [Symbol.dispose]: () => {
+        if (sourceDisposed) return
+        sourceDisposed = true
+        disposeSource()
+      },
+    } as SessionObservation
+    ctx.provide('sessionQuery', { observeSession: () => Promise.resolve(source) } as never)
+    const { web } = controllers(ctx, () => { throw new Error('activation failed') })
+
+    await expect(web.activate({ address: { kind: 'session', sessionId } }, signal()))
+      .rejects.toThrow('activation failed')
+    expect(disposePromotion).toHaveBeenCalledOnce()
+    expect(disposeSource).toHaveBeenCalledOnce()
     await ctx.fiber.dispose()
   })
 
@@ -770,6 +927,7 @@ describe('Session history and Web follow', () => {
     ctx.provide('sessionQuery', {
       observeSession: () => Promise.resolve({
         source: 'live',
+        baseSeq: SessionLogOffset(0),
         header: meta,
         inheritedEventCount: SessionLogOffset(0),
         events: [],

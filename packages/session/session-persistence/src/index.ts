@@ -22,6 +22,8 @@ export type {
   SessionHandleFlushOptions,
   SessionHandleReadOptions,
   SessionHandleReadResult,
+  SessionHandleTailReadOptions,
+  SessionHandleTailReadResult,
 } from './handle.ts'
 export {
   SessionAlreadyExistsError,
@@ -101,6 +103,21 @@ export interface SessionInspection extends SessionStorageMetadata {
 export interface SessionPersistenceOpenOptions {
   /** Optional cancellation observed before backend work starts. */
   readonly signal?: AbortSignal
+  /**
+   * Open a `read` handle without decoding the stored event log up front. A
+   * consumer that only needs the header or the trailing window (never a replay
+   * of the whole log) then opens a large session without paying for a full
+   * decode. Ignored for `write`, which always validates the stored log before
+   * granting mutation.
+   *
+   * Lazy opening defers, but never skips, validation: `read` still validates
+   * every event it returns, and a backend with no lazy path may decode eagerly
+   * and answer identically at higher cost. Because the body is not decoded
+   * during a deferred open, a stored log that a full open would refuse (corrupt
+   * events, unknown vocabulary, malformed message data) opens successfully
+   * here; the refusal surfaces on the first full `read`.
+   */
+  readonly deferEvents?: boolean
 }
 
 /** Options for {@link SessionPersistence.stat}. */

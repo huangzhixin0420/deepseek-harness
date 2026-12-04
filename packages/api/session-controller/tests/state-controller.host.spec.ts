@@ -113,6 +113,7 @@ describe('StateController', () => {
     }
     const observation: SessionObservation = {
       source: 'prepared',
+      baseSeq: SessionLogOffset(0),
       header,
       inheritedEventCount: SessionLogOffset(0),
       events: [],
@@ -136,7 +137,7 @@ describe('StateController', () => {
     f.addPending('approval/request')
     f.addPending('ignored', SessionId('other'))
     expect(await f.controller.state(f.request, f.abort.signal)).toEqual({ ...emptyState, pendingInput: ['approval', 'question', 'other'] })
-    expect(read).toHaveBeenCalledWith({ sessionId: f.session.id, projection: false }, f.abort.signal, expect.any(Function))
+    expect(read).toHaveBeenCalledWith({ sessionId: f.session.id, projection: false, window: {} }, f.abort.signal, expect.any(Function))
   })
 
   it('preserves live queues, RPC identities and steering versus context placement', async () => {

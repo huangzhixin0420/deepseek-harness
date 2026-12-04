@@ -144,7 +144,7 @@ export class StateController {
         pendingInput: this.pendingInput(agent.session.id),
       }
     }
-    const state = await this.historyController.usingObservation({ sessionId, projection: false }, signal, (observation) => {
+    const state = await this.historyController.usingObservation({ sessionId, projection: false, window: {} }, signal, (observation) => {
       // A live source means the Session attached during this read; report its live state
       // rather than a live cursor paired with an inactive sample.
       if (!retried && observation.source === 'live') return undefined

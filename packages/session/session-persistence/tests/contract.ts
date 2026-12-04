@@ -171,6 +171,54 @@ export function runPersistenceContract(name: string, make: () => Promise<Contrac
       }
     })
 
+    it('readTail returns the trailing window with its true coordinates, when the backend offers one', async () => {
+      const { persistence, dispose } = await make()
+      try {
+        const handle = await persistence.create(meta('tail-window', '/work'))
+        const readTail = handle.readTail?.bind(handle)
+        if (readTail === undefined) {
+          // A backend without a tail path is conformant: callers fall back to read.
+          await handle.close()
+          return
+        }
+        // A created, unmaterialized session has no events, so its window is empty.
+        expect(await readTail(5)).toMatchObject({ events: [], logLength: 0, baseSeq: 0 })
+
+        const log = oneTurnLog()
+        await handle.append(log)
+        const fullRead = await handle.read()
+        const full = fullRead.events
+        expect(full).toEqual(log)
+
+        for (const maxEvents of [1, 3, 100]) {
+          const tail = await readTail(maxEvents)
+          const expected = full.slice(Math.max(0, full.length - maxEvents))
+          if (expected.length === full.length) expect(tail.eventState).toBe(fullRead.eventState)
+          expect(tail.logLength).toBe(full.length)
+          expect(tail.baseSeq).toBe(full.length - expected.length)
+          expect(tail.events).toEqual(expected)
+          // The window's coordinates address the same log a full read serves.
+          expect((await handle.read(tail.baseSeq, tail.events.length)).events).toEqual(tail.events)
+        }
+
+        // A zero-length window still reports the exact logical length.
+        const empty = await readTail(0)
+        expect(empty.events).toEqual([])
+        expect(empty.logLength).toBe(full.length)
+        expect(empty.baseSeq).toBe(full.length)
+
+        // The window never moves the append cursor: the next batch continues at the true end.
+        await handle.append(secondTurn(full.length))
+        const grown = await readTail(2)
+        expect(grown.logLength).toBe(full.length + 2)
+        expect(grown.events.map(event => event.seq)).toEqual([full.length, full.length + 1])
+        await handle.close()
+        await expect(readTail(1)).rejects.toBeInstanceOf(SessionHandleClosedError)
+      } finally {
+        await dispose()
+      }
+    })
+
     it('read rejects negative or fractional offsets and lengths', async () => {
       const { persistence, dispose } = await make()
       try {

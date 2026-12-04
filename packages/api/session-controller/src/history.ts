@@ -127,14 +127,18 @@ export function rejectNotFound(address: SessionAddress): never {
 }
 
 /**
- * Cut one message-aligned backwards page from a contiguous event prefix.
+ * Cut one message-aligned backwards page from one contiguous observation.
  *
  * The scan walks backwards and stops at the first satisfied budget, so that
  * budget's cut bounds the page; later budgets are never reached. `maxEvents`
  * bounds the scan itself: it never reads more trailing events than the cap
- * allows, and it wins over an earlier `sourceEventSeqs` group start.
+ * allows, and it wins over an earlier `sourceEventSeqs` group start. The scan
+ * never crosses `baseSeq` — the first seq the observation actually holds — so a
+ * windowed observation (`baseSeq > 0`) serves a shorter page and reports the
+ * unread prefix through `hasMore` instead of inventing events.
  *
- * @param events - contiguous events starting at seq 0.
+ * @param events - contiguous events starting at `baseSeq`.
+ * @param baseSeq - seq of `events[0]`; index into `events` by `seq - baseSeq`.
  * @param beforeSeq - exclusive upper offset of an older page.
  * @param maxMessages - message budget.
  * @param throughSeq - inclusive log cut.
@@ -144,6 +148,7 @@ export function rejectNotFound(address: SessionAddress): never {
  */
 export function paginate(
   events: readonly SessionEvent[],
+  baseSeq: SessionLogOffsetType,
   beforeSeq: SessionLogOffsetType | undefined,
   maxMessages: number,
   throughSeq: SessionSeqCursor,
@@ -152,11 +157,13 @@ export function paginate(
 ): { readonly events: SessionEvent[]; readonly hasMore: boolean } {
   const end = SessionLogOffset(Math.min(throughSeq + 1, beforeSeq ?? throughSeq + 1))
   const eventFloor = SessionLogOffset(maxEvents === undefined ? 0 : Math.max(0, end - maxEvents))
+  // The window's first seq is the lowest event this observation can serve.
+  const floor = SessionLogOffset(Math.max(eventFloor, baseSeq))
   let count = 0
   let turns = 0
-  let cut = eventFloor
-  for (let index = end - 1; index >= eventFloor; index--) {
-    const event = events[index] as SessionEvent
+  let cut = floor
+  for (let index = end - 1; index >= floor; index--) {
+    const event = events[index - baseSeq] as SessionEvent
     if (turnWindow !== undefined && event.type === 'turn/start') {
       turns++
       if (count >= turnWindow.minMessages && turns >= turnWindow.minTurns) {
@@ -174,11 +181,13 @@ export function paginate(
       }
     }
     if (count >= maxMessages) {
-      cut = SessionLogOffset(Math.max(groupStart, eventFloor))
+      // A group start below the window floor is clamped: the cited event is in
+      // the unread prefix, so the page begins at the oldest event it holds.
+      cut = SessionLogOffset(Math.max(groupStart, floor))
       break
     }
   }
-  return { events: events.slice(cut, end), hasMore: cut > 0 }
+  return { events: events.slice(cut - baseSeq, end - baseSeq), hasMore: cut > 0 }
 }
 
 /**

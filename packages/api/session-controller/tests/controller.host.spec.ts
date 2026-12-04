@@ -257,6 +257,108 @@ describe('SessionController facade', () => {
     },
   )
 
+  it('returns the activation receipt before the background preparation settles', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    const sessionId = SessionId('activate-receipt')
+    const header: SessionHeader = {
+      version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace', isSeeded: false,
+    }
+    ctx.provide('sessionPersistence', testSessionPersistence(ctx, {
+      list: () => Promise.resolve([header]),
+      inspect: () => Promise.resolve({
+        meta: header,
+        inheritedEventCount: SessionLogOffset(0),
+        events: [],
+      }),
+    }) as never)
+    const controller = await createSessionTestController(ctx, defaults)
+    const agents = (controller as unknown as { agents: ApiSessionAgentController }).agents
+    const started = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    const resolve = vi.spyOn(agents, 'resolveObservedAgent').mockImplementation(async () => {
+      started.resolve(undefined)
+      await release.promise
+      return { agent: { id: sessionId, session: { id: sessionId }, ctx, status: 'idle' } as unknown as Agent }
+    })
+
+    await expect(controller.activate(
+      { address: { kind: 'session', sessionId } },
+      new AbortController().signal,
+    )).resolves.toEqual({ accepted: true })
+    // Preparation starts on its own lease, so admission never waits for the Agent.
+    await started.promise
+    expect(resolve).toHaveBeenCalledOnce()
+    release.resolve(undefined)
+    await ctx.fiber.dispose()
+  })
+
+  it('does not reactivate a Session whose Agent is already live', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    const controller = await createSessionTestController(ctx, defaults)
+    const agents = (controller as unknown as { agents: ApiSessionAgentController }).agents
+    const resolve = vi.spyOn(agents, 'resolveObservedAgent')
+    const session = ctx.sessions.create(SessionId('activate-live-agent'), { meta: { cwd: '/workspace' } })
+
+    await expect(controller.activate(
+      { address: { kind: 'session', sessionId: session.id } },
+      new AbortController().signal,
+    )).resolves.toEqual({ accepted: true })
+    expect(resolve).not.toHaveBeenCalled()
+    await ctx.fiber.dispose()
+  })
+
+  it.each(['domain-error', 'throw'] as const)(
+    'contains a background activation failure: %s',
+    async (outcome) => {
+      const ctx = new Context()
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.plugin(AgentRegistry)
+      const sessionId = SessionId(`activate-failure-${outcome}`)
+      const header: SessionHeader = {
+        version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, cwd: '/workspace', isSeeded: false,
+      }
+      ctx.provide('sessionPersistence', testSessionPersistence(ctx, {
+        list: () => Promise.resolve([header]),
+        inspect: () => Promise.resolve({
+          meta: header,
+          inheritedEventCount: SessionLogOffset(0),
+          events: [],
+        }),
+      }) as never)
+      const controller = await createSessionTestController(ctx, defaults)
+      const agents = (controller as unknown as { agents: ApiSessionAgentController }).agents
+      const apiError = vi.fn()
+      ctx.on('api-session/error', apiError)
+      const logError = vi.spyOn(ctx.logger, 'error').mockImplementation(() => {})
+      vi.spyOn(agents, 'resolveObservedAgent').mockImplementation(async () => {
+        if (outcome === 'throw') throw new Error('activation crashed')
+        return { error: new RemoteError('gateway/internal', 'activation unavailable', {}) }
+      })
+
+      await expect(controller.activate(
+        { address: { kind: 'session', sessionId } },
+        new AbortController().signal,
+      )).resolves.toEqual({ accepted: true })
+      if (outcome === 'domain-error') {
+        await vi.waitFor(() => {
+          expect(apiError).toHaveBeenCalledWith(sessionId, 'activation unavailable')
+        })
+      } else {
+        await vi.waitFor(() => {
+          expect(logError).toHaveBeenCalledWith(expect.stringContaining('activation crashed'))
+        })
+      }
+      await ctx.fiber.dispose()
+    },
+  )
+
   it('waits for an admitted background promotion during teardown', async () => {
     const ctx = new Context()
     await ctx.plugin(SessionStore)

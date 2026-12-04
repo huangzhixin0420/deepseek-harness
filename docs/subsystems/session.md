@@ -1062,6 +1062,14 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
 @Remote({ mode: 'stream' }) follow(request: SessionFollowRequest, signal: AbortSignal): AsyncIterable<SessionFollowFrame>
 
 /**
+ * Start background activation of one cold Session after its opening snapshot.
+ * @param request - durable address of the Session to activate.
+ * @param signal - cancellation for the opening observation read.
+ * @returns the admission receipt, returned without waiting for Agent preparation.
+ */
+@Remote('activate') activate(request: SessionActivateRequest, signal: AbortSignal): Promise<SessionActivateValue>
+
+/**
  * Read exact projections, returning cached hints only when migration is required.
  * @param request - Session whose current values are required.
  * @param signal - cancellation for the Session read.

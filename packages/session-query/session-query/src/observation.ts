@@ -8,23 +8,43 @@ import type {
   SessionPersistenceRevision,
   SessionPersistenceSnapshot,
 } from '@deepseek-ai/dsh-session-persistence'
-import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
+import type { ProjectionCheckpoint, ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
+import type {
+  SessionHandle,
+  SessionHandleTailReadResult,
+} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-session-projection-cache'
-import { SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE, SessionQueryError } from './config.ts'
+import {
+  SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE,
+  SESSION_QUERY_DEFAULT_WINDOW_EVENTS,
+  SessionQueryError,
+} from './config.ts'
 import { readColdSessionLog, type ColdSessionLog } from './cold-read.ts'
 
 /** One exact immutable Session cut retained for the caller's read lifetime. */
 export interface SessionObservation extends Disposable {
-  /** Whether the cut came from an attached Session or a retained preparation. */
-  readonly source: 'live' | 'prepared'
+  /**
+   * Whether the cut came from an attached Session, a retained preparation, or
+   * a trailing window of the stored log.
+   */
+  readonly source: 'live' | 'prepared' | 'window'
   /** Immutable Session identity metadata. */
   readonly header: SessionHeader
   /** Exact fork-inherited event count paired with {@link header}. */
   readonly inheritedEventCount: SessionLogOffsetType
   /**
-   * Immutable contiguous events at {@link cursor}. A live observation
-   * materializes this array on first read, so a consumer that reads only the
-   * header, cursor, or projections never copies the log.
+   * First seq present in {@link events}; every earlier event exists in the log
+   * but was not read. `0` means the observation covers the log from its first
+   * event, and every index in {@link events} is then the absolute seq.
+   * A windowed read (`source: 'window'`) starts above 0 whenever the trailing
+   * window is shorter than the log.
+   */
+  readonly baseSeq: SessionLogOffsetType
+  /**
+   * Immutable contiguous events from {@link baseSeq} through {@link cursor}.
+   * A live observation materializes this array on first read, so a consumer
+   * that reads only the header, cursor, or projections never copies the log.
+   * Index into it by `seq - baseSeq`, never by `seq`.
    */
   readonly events: readonly SessionEvent[]
   /** Last observed event seq, or -1 for an empty log. */
@@ -46,6 +66,21 @@ export interface SessionObservationOptions {
   readonly signal?: AbortSignal
   /** Whether to compute every projection or leave projection state untouched. */
   readonly projectionMode?: 'all' | 'none'
+  /**
+   * Read the stored log's trailing window instead of decoding it completely.
+   *
+   * The window always ends at the stored log's last event and covers at least
+   * the caller's `floor`; a projection read additionally widens it to reach the
+   * projection cache's restore floor. Every configuration that cannot be served
+   * exactly this way — a historical generation, a seeded fork cut, a backend
+   * without `readTail`, an unusable checkpoint, a tail that needs synthetic
+   * closers — falls back to the complete-log path, so the observation is
+   * identical either way. Omit to read the complete log.
+   */
+  readonly window?: {
+    /** Lowest seq the observation must cover; the window widens to reach it. */
+    readonly floor?: SessionLogOffsetType
+  }
 }
 
 /**
@@ -86,6 +121,7 @@ export class SessionObservationReader {
   constructor(
     private readonly ctx: Context,
     private readonly cacheCapacity: number = SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE,
+    private readonly windowEvents: number = SESSION_QUERY_DEFAULT_WINDOW_EVENTS,
   ) {}
 
   /**
@@ -117,7 +153,166 @@ export class SessionObservationReader {
     sessionId: SessionId,
     options: SessionObservationOptions = {},
   ): Promise<SessionObservation> {
+    if (options.window !== undefined) {
+      const windowed = await this.readWindow(sessionId, options)
+      if (windowed !== undefined) return windowed
+    }
     return (await this.acquire(sessionId, options)).observation
+  }
+
+  /**
+   * Observe the stored log's trailing window without decoding the complete log.
+   *
+   * The cut is exact because the complete path is: a `deferEvents` read open
+   * yields the same header and fork cut, `readTail` yields the same trailing
+   * events with the log's true length and window base, and the projection cache
+   * supplies the identity-matched checkpoint rows that
+   * `sessionProjections.restore` folds that window from. Every condition this
+   * path cannot satisfy exactly returns `undefined`, so the caller reads the
+   * complete log and its results and refusals stay authoritative.
+   * @param sessionId - logical Session identity.
+   * @param options - cancellation, projection selection, and the required window floor.
+   * @returns the windowed observation, or `undefined` when the complete log must be read.
+   */
+  private async readWindow(
+    sessionId: SessionId,
+    options: SessionObservationOptions,
+  ): Promise<SessionObservation | undefined> {
+    const { signal, projectionMode = 'all' } = options
+    throwIfObservationAborted(signal)
+    const live = this.ctx.sessions.get(sessionId)
+    if (live !== undefined) return this.live(live, projectionMode)
+    const persistence = this.ctx.get('sessionPersistence')
+    if (persistence === undefined) throw notFound(sessionId)
+    const snapshot = await this.statSource(persistence, sessionId, signal)
+    // A historical generation and a seeded fork cut both need decoded state the
+    // window never reads; the complete path owns their migration and identity.
+    if (snapshot.formatStatus === 'migration-required' || snapshot.header.isSeeded) return undefined
+    const registry = projectionMode === 'none' ? undefined : this.ctx.get('sessionProjections')
+    const cache = registry === undefined ? undefined : this.ctx.get('sessionProjectionCache')
+    // A cold projection fold must start from identity-matched rows or from no
+    // registered unit at all; without the cache every live unit would refold
+    // from `init` over a window that never contains its first event.
+    if (registry !== undefined && cache === undefined) return undefined
+    let checkpoint: ProjectionCheckpoint = {}
+    let restoreFloor: SessionLogOffsetType | undefined
+    if (cache !== undefined) {
+      try {
+        const restore = cache.checkpointForRestore(snapshot.header, SessionLogOffset(0))
+        checkpoint = restore.rows
+        restoreFloor = restore.floor
+      } catch {
+        // The cache refuses an inconsistent lifecycle header; the complete path repeats the refusal.
+        return undefined
+      }
+      // `0` means a live unit has no usable row the stored log extends past.
+      if (restoreFloor === 0) return undefined
+    }
+    const openOptions = signal === undefined ? { deferEvents: true } : { deferEvents: true, signal }
+    let handle
+    try {
+      handle = await persistence.open(sessionId, 'read', openOptions)
+    } catch (error: unknown) {
+      throwIfObservationAborted(signal)
+      throw mapPersistenceFailure(sessionId, error)
+    }
+    try {
+      if (handle.header.id !== sessionId || handle.inheritedEventCount !== 0) return undefined
+      const readTail = handle.readTail?.bind(handle)
+      if (readTail === undefined) return undefined
+      let tail = await this.readTailWindow(readTail, this.windowEvents, signal)
+      if (tail === undefined) return undefined
+      const requested = options.window?.floor
+      let required = tail.baseSeq
+      if (requested !== undefined && requested < required) {
+        required = SessionLogOffset(Math.max(0, requested - this.windowEvents))
+      }
+      if (restoreFloor !== undefined && restoreFloor < required) required = restoreFloor
+      if (required < tail.baseSeq) {
+        const needed = tail.logLength - required
+        if (needed > tail.events.length) {
+          // Past half the log the complete read is both cheaper and cacheable.
+          if (needed * 2 > tail.logLength) return undefined
+          const widened = await this.readTailWindow(readTail, needed, signal)
+          if (widened === undefined || widened.logLength !== tail.logLength || widened.baseSeq > required) {
+            return undefined
+          }
+          tail = widened
+        }
+      }
+      // A tail that would need synthetic closers is balanced by the complete
+      // path from the whole log; a window cannot reconstruct them exactly.
+      if (!windowedTailIsBalanced(tail.events, tail.baseSeq)) return undefined
+      let projections: ProjectionSnapshot | undefined
+      if (registry !== undefined) {
+        try {
+          projections = registry
+            .restore(checkpoint, tail.events, tail.baseSeq, handle.header, handle.inheritedEventCount)
+            .snapshot
+        } catch {
+          return undefined
+        }
+      }
+      return this.windowLease({
+        header: handle.header,
+        inheritedEventCount: handle.inheritedEventCount,
+        baseSeq: tail.baseSeq,
+        events: tail.events,
+        cursor: tail.logLength === 0 ? -1 : SessionSeq(tail.logLength - 1),
+        ...projections === undefined ? {} : { projections },
+      })
+    } finally {
+      try {
+        await handle.close()
+      } catch {
+        // The window is already fully read; a close failure cannot change it.
+      }
+    }
+  }
+
+  /** Read one trailing window, treating a backend refusal as "read the complete log instead". */
+  private async readTailWindow(
+    readTail: NonNullable<SessionHandle['readTail']>,
+    maxEvents: number,
+    signal: AbortSignal | undefined,
+  ): Promise<SessionHandleTailReadResult | undefined> {
+    try {
+      return await readTail(maxEvents, signal === undefined ? undefined : { signal })
+    } catch {
+      throwIfObservationAborted(signal)
+      // A window the backend cannot establish is not an observation failure:
+      // the complete path re-reads the log and owns whatever refusal it makes.
+      return undefined
+    }
+  }
+
+  /** Build one disposable lease over an exact trailing window. */
+  private windowLease(cut: {
+    readonly header: SessionHeader
+    readonly inheritedEventCount: SessionLogOffsetType
+    readonly baseSeq: SessionLogOffsetType
+    readonly events: readonly SessionEvent[]
+    readonly cursor: SessionSeqCursor
+    readonly projections?: ProjectionSnapshot
+  }): SessionObservation {
+    const lease = (): SessionObservation => {
+      let disposed = false
+      return {
+        source: 'window',
+        header: cut.header,
+        inheritedEventCount: cut.inheritedEventCount,
+        baseSeq: cut.baseSeq,
+        events: cut.events,
+        cursor: cut.cursor,
+        ...cut.projections === undefined ? {} : { projections: cut.projections },
+        retain: () => {
+          if (disposed) throw new Error(`session observation "${cut.header.id}" is disposed`)
+          return lease()
+        },
+        [Symbol.dispose]: () => { disposed = true },
+      }
+    }
+    return lease()
   }
 
   /** Pair a live or prepared Session with the observation lease that retains it. */
@@ -280,6 +475,7 @@ export class SessionObservationReader {
         source: 'prepared',
         header: entry.session.header,
         inheritedEventCount: entry.session.inheritedEventCount,
+        baseSeq: SessionLogOffset(0),
         events: entry.events,
         cursor: entry.events.at(-1)?.seq ?? -1,
         revision: entry.revision,
@@ -326,6 +522,7 @@ export class SessionObservationReader {
         source: 'live',
         header: session.header,
         inheritedEventCount: session.inheritedEventCount,
+        baseSeq: SessionLogOffset(0),
         get events() {
           // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
           materialized ??= session.snapshotEvents(SessionLogOffset(0), seq)
@@ -351,6 +548,31 @@ export class SessionObservationReader {
       ? registry.hydrate(entry.session, {}, entry.events, SessionLogOffset(0))
       : cache.hydratePrepared(entry.session, entry.events)
   }
+}
+
+/**
+ * Whether a trailing window can be read without the synthetic closers the
+ * complete path derives from the whole log.
+ *
+ * A balanced stored tail (the last turn boundary is a `turn/end`, or the window
+ * already starts at the first event) yields no closers, so the window's events
+ * are the complete path's events. Anything else leaves a turn open or a tool
+ * call unanswered outside the window, which only a complete scan can resolve.
+ */
+function windowedTailIsBalanced(events: readonly SessionEvent[], baseSeq: SessionLogOffsetType): boolean {
+  if (events.length === 0 || baseSeq === 0) return true
+  let open = false
+  let sawBoundary = false
+  for (const event of events) {
+    if (event.type === 'turn/start') {
+      open = true
+      sawBoundary = true
+    } else if (event.type === 'turn/end') {
+      open = false
+      sawBoundary = true
+    }
+  }
+  return sawBoundary && !open
 }
 
 function throwIfObservationAborted(signal: AbortSignal | undefined): void {

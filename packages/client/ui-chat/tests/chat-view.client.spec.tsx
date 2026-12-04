@@ -519,12 +519,14 @@ function makeHarness(
   const connection = createSnapshotStore<ConnectionState | undefined>('connected')
   const useConnectionState = bindSnapshotSelector(connection)
   const SessionProviderStub: ChatViewSlotProps['SessionProvider'] = ({ children }) => <>{children}</>
+  const activate = vi.fn()
   const props: HarnessStandardProps = {
     fileDrag,
     resolveFilePath: vi.fn((path: string) => path),
     renderFactorySlot,
     usePanelInfo: selector => selector({ activePanelId: null }),
     sessionId: SID,
+    activate,
     useSession: bindSnapshotSelector(session.source),
     useChat: bindSnapshotSelector(chatSource.source),
     useChatNode,
@@ -601,7 +603,7 @@ function makeHarness(
     session.set(sessionUpdate)
   }
   return {
-    set, setSession: session.set, setChat: chatSource.set, ChatView, props,
+    set, setSession: session.set, setChat: chatSource.set, ChatView, props, activate,
     setConnection: (state: ConnectionState) => { connection.set(state) },
     openFile, openUserFile, loadOlder, consumeOlder, prepareOlder, loadThrough, openView,
     setOutline: (value: unknown) => { outlineValue = value },
@@ -4749,6 +4751,43 @@ describe('ChatView', () => {
     const loading = makeHarness({}, { openState: 'loading' })
     const lv = render(<loading.ChatView {...loading.props} />)
     expect(lv.getByText('载入历史…')).toBeTruthy()
+  })
+
+  it('activates the Session only after its first screen opens, once per mount', async () => {
+    const h = makeHarness({}, { openState: 'loading' })
+    const view = render(<h.ChatView {...h.props} />)
+    // Before open the opening snapshot is not on screen yet, so nothing asks.
+    expect(h.activate).not.toHaveBeenCalled()
+
+    h.setSession({ openState: 'open' })
+    await waitFor(() => { expect(h.activate).toHaveBeenCalledTimes(1) })
+
+    // Another commit of the same mounted view reuses the Session request.
+    await act(async () => { h.setSession({ running: true }) })
+    expect(h.activate).toHaveBeenCalledTimes(1)
+
+    // A reopen (open → loading → open) asks again.
+    await act(async () => { h.setSession({ openState: 'loading' }) })
+    await act(async () => { h.setSession({ openState: 'open' }) })
+    expect(h.activate).toHaveBeenCalledTimes(2)
+
+    // Every mount asks once for its own opening screen.
+    view.unmount()
+    const second = render(<h.ChatView {...h.props} />)
+    await waitFor(() => { expect(h.activate).toHaveBeenCalledTimes(3) })
+    second.unmount()
+  })
+
+  it('activates each Session once when the open view switches Sessions', async () => {
+    const first = makeHarness()
+    const second = makeHarness()
+    const view = render(<first.ChatView {...first.props} />)
+    await waitFor(() => { expect(first.activate).toHaveBeenCalledTimes(1) })
+
+    const otherId = 's2' as SessionId
+    view.rerender(<second.ChatView {...second.props} sessionId={otherId} />)
+    await waitFor(() => { expect(second.activate).toHaveBeenCalledTimes(1) })
+    expect(first.activate).toHaveBeenCalledTimes(1)
   })
 
   it('renders command nodes as durable rows: settled text, error state, executing spinner, run-less soft-fall', () => {

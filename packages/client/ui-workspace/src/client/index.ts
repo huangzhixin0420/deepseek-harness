@@ -134,7 +134,7 @@ export interface Config {
 }
 
 /** Validated recent-Session cache configuration. */
-export const Config: z<Config> = z.object({ recentSessionLimit: z.natural().default(2) })
+export const Config: z<Config> = z.object({ recentSessionLimit: z.natural().default(6) })
 
 /** Dictionary namespace owned by this plugin. */
 const NS = 'workspace'

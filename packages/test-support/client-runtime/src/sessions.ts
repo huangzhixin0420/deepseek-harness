@@ -122,6 +122,12 @@ export class FixtureSession implements SessionFace {
   private submissionSeq = 0
 
   /**
+   * Inert stub; activation is a Host-side follow-on a fixture never needs.
+   * Supply `activate` on the fixture's session face to observe the call.
+   */
+  activate(): void {}
+
+  /**
    * Fail-loud stub; supply `readAttachment` on the fixture's session face to exercise it.
    * @param _attachment - complete durable image reference.
    * @returns never — always throws.

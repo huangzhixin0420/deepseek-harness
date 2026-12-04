@@ -11,7 +11,8 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { errorChain } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionEvent, SessionHeader, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import {
   assertContiguous,
   SessionAlreadyExistsError,
@@ -29,6 +30,8 @@ import type {
   SessionHandleFlushOptions,
   SessionHandleReadOptions,
   SessionHandleReadResult,
+  SessionHandleTailReadOptions,
+  SessionHandleTailReadResult,
 } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionWriteLease } from './lease.ts'
 
@@ -52,6 +55,13 @@ export interface JsonlHandleStorage {
   resolveCurrentLog(id: SessionId, signal?: AbortSignal): Promise<string | undefined>
   /** Read and validate the stored log at `path`, including its established event aliasing state. */
   readStoredLog(path: string, expectedId: SessionId, signal?: AbortSignal): Promise<SessionHandleReadResult>
+  /** Read the stored log's trailing window at `path`, decoding only its tail when possible. */
+  readStoredLogTail(
+    path: string,
+    expectedId: SessionId,
+    maxEvents: number,
+    signal?: AbortSignal,
+  ): Promise<SessionHandleTailReadResult>
   /** Whether the id is still a created-but-unmaterialized session here. */
   hasPendingSession(id: SessionId): boolean
   /** Acquire the session's cross-process write lock in its artifact directory. */
@@ -153,6 +163,75 @@ export class JsonlSessionHandle implements SessionHandle {
       }
     }
     return result
+  }
+
+  /**
+   * Read the stored log's trailing window; see the seam contract.
+   * @param maxEvents - maximum window length.
+   * @param options - optional cancellation.
+   * @returns the trailing window plus its true logical coordinates.
+   */
+  async readTail(maxEvents: number, options?: SessionHandleTailReadOptions): Promise<SessionHandleTailReadResult> {
+    this.assertOpen('readTail')
+    if (!Number.isSafeInteger(maxEvents) || maxEvents < 0) {
+      throw new TypeError(`readTail maxEvents must be a non-negative safe integer, got ${String(maxEvents)}`)
+    }
+    options?.signal?.throwIfAborted()
+    let result: SessionHandleTailReadResult
+    const primed = this.state.primed
+    if (primed !== undefined) {
+      if (this.access === 'write') {
+        result = this.readPrimedTail(primed, maxEvents)
+      } else {
+        const currentPath = await this.storage.resolveCurrentLog(this.id, options?.signal)
+        if (currentPath === undefined) {
+          result = this.readPrimedTail(primed, maxEvents)
+        } else {
+          this.state.primed = undefined
+          result = await this.readCurrentTail(currentPath, maxEvents, options?.signal)
+        }
+      }
+    } else if (this.access === 'write' && !this.state.materialized) {
+      result = { eventState: 'detached', events: [], logLength: SessionLogOffset(0), baseSeq: SessionLogOffset(0) }
+    } else {
+      const currentPath = await this.storage.resolveCurrentLog(this.id, options?.signal)
+      if (currentPath !== undefined) {
+        result = await this.readCurrentTail(currentPath, maxEvents, options?.signal)
+      } else if (this.storage.hasPendingSession(this.id)) {
+        result = { eventState: 'detached', events: [], logLength: SessionLogOffset(0), baseSeq: SessionLogOffset(0) }
+      } else {
+        throw new SessionPersistenceNotFoundError(this.id)
+      }
+    }
+    this.observedLength = Math.max(this.observedLength, result.logLength)
+    return result
+  }
+
+  /** Read one window from the prepared historical prefix retained by this handle. */
+  private readPrimedTail(source: SessionHandleReadResult, maxEvents: number): SessionHandleTailReadResult {
+    const logLength = source.events.length
+    const events = source.events.slice(Math.max(0, logLength - maxEvents))
+    this.observedLength = Math.max(this.observedLength, logLength)
+    return {
+      eventState: source.eventState,
+      events,
+      logLength: SessionLogOffset(logLength),
+      baseSeq: SessionLogOffset(logLength - events.length),
+    }
+  }
+
+  /** Read one current physical generation's window and enforce this handle's monotonic view. */
+  private async readCurrentTail(
+    path: string,
+    maxEvents: number,
+    signal?: AbortSignal,
+  ): Promise<SessionHandleTailReadResult> {
+    const source = await this.storage.readStoredLogTail(path, this.id, maxEvents, signal)
+    if (source.logLength < this.observedLength) {
+      throw new Error(`session "${this.id}": stored log shrank below a previously observed prefix (${source.logLength} < ${this.observedLength})`)
+    }
+    this.observedLength = source.logLength
+    return source
   }
 
   /** Read one slice from the prepared historical prefix retained by this handle. */

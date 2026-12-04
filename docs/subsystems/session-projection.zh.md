@@ -299,6 +299,28 @@ cachedPredecessorTitle(meta: SessionHeader): ProjectionSnapshot | undefined
 hydratePrepared( session: Session, events: readonly SessionEvent[], ): ProjectionSnapshot
 
 /**
+ * The identity-matched rows a cold tail restore may seed from, plus the seq
+ * that restore may start at.
+ *
+ * The caller holds a stored header and its exact inherited cut but no
+ * decoded log prefix: it reads one stored-log suffix from persistence and
+ * folds it with `sessionProjections.restore` from {@link
+ * ProjectionCheckpointRestore.floor}. That fold is sound only while every
+ * live unit still has a version-matching row the log extends past, so the
+ * floor is the registry's own `restoreFloor` answer: `0` means some live unit
+ * must refold from the first event and the caller must fall back to a
+ * complete read, while `undefined` means no live unit needs folding at all.
+ * A lifecycle the cache never recorded has no rows, so it reads as that same
+ * fall-back. The rows are the stored record's own tables, not a copy —
+ * `restore` only reads them, and the caller must neither mutate nor retain
+ * them.
+ * @param meta - the stored session header (identity witness).
+ * @param inheritedEventCount - exact inherited prefix length of the stored log.
+ * @returns the identity-matched rows and their restore floor.
+ */
+checkpointForRestore( meta: SessionHeader, inheritedEventCount: SessionLogOffset, ): ProjectionCheckpointRestore
+
+/**
  * Durably checkpoint one live session NOW (all mandatory points call
  * this; tests and carriers may too). The registry cut is snapshotted at
  * this boundary (states are live references), then the session's record is

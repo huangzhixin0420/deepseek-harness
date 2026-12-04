@@ -350,9 +350,24 @@ function parseHeaderRecord(record: Buffer): { readonly meta: SessionHeader; read
   if (record.length === 0 || record.at(-1) !== 0x0A || record.indexOf(0x0A) !== record.length - 1) {
     throw new Error('empty or header-less session log')
   }
+  return parseHeaderText(record.subarray(0, -1).toString('utf8'))
+}
+
+/**
+ * Parse one stored header line without its trailing newline, applying the same
+ * version, retired-field, and structural checks a full scan applies.
+ * @param text - the artifact's first JSONL record without its newline.
+ * @returns the validated current logical header.
+ */
+export function parseStoredHeaderText(text: string): SessionHeader {
+  return parseHeaderText(text).meta
+}
+
+/** Parse one header record's text into logical metadata and its restore state. */
+function parseHeaderText(text: string): { readonly meta: SessionHeader; readonly restore: SessionFormatRestore } {
   let parsed: unknown
   try {
-    parsed = JSON.parse(record.subarray(0, -1).toString('utf8'))
+    parsed = JSON.parse(text)
   } catch {
     throw new Error('corrupt session log: header line is not valid JSON')
   }

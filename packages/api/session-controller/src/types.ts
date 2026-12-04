@@ -494,10 +494,28 @@ export interface SessionPageRequest {
   }
 }
 
+/** One background-activation request for a durable Session address. */
+export interface SessionActivateRequest {
+  readonly address: SessionAddress
+}
+
+/**
+ * Receipt that background activation was admitted. A live Session is already
+ * activated and a direct subagent is never activated, so both return the same
+ * receipt without starting work.
+ */
+export interface SessionActivateValue {
+  readonly accepted: true
+}
+
 /** One live event request for a durable Session address. */
 export interface SessionFollowRequest extends Pick<SessionPageRequest, 'maxMessages' | 'maxEvents' | 'turnWindow'> {
   readonly address: SessionAddress
-  /** Request background activation; omission leaves the read passive. */
+  /**
+   * Start background activation before the opening snapshot; omission leaves
+   * the read passive. The Web Client omits it and requests activation through
+   * `session/activate` after it applied that snapshot.
+   */
   readonly activate?: boolean
   /** Include process-local assistant presentation frames for the Web client. */
   readonly assistantStream?: true

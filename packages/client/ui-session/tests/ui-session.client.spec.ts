@@ -118,6 +118,7 @@ function createSessionsBench(ctx: Context): SessionsBench {
         },
         getSnapshot: () => snapshot.getSnapshot(),
         subscribe: (listener: () => void) => snapshot.subscribe(listener),
+        activate: vi.fn(),
       } as unknown as SessionBinding['session']
       const binding: SessionBinding = {
         sessionId: id,
@@ -285,10 +286,27 @@ describe('UiSession bindings', () => {
       key: undefined,
       hooks: { session: undefined },
       keyedHooks: { projection: undefined },
-      props: { sessionId: undefined },
+      props: { sessionId: undefined, activate: absent.getSnapshot().props.activate },
     })
+    expect(typeof absent.getSnapshot().props.activate).toBe('function')
     expect(changed).not.toHaveBeenCalled()
     expect(bench.resolveBinding).not.toHaveBeenCalled()
+  })
+
+  it('bridges activate to the bound Session and keeps the absent projection callable', () => {
+    const ctx = new Context()
+    const bench = createSessionsBench(ctx)
+    const service = createUiSession(ctx, bench)
+    const binding = bench.binding(sessionId('s1'))
+    const source = service.bindingSource(bench.reference(binding))
+    const activateSpy = vi.spyOn(binding.session, 'activate')
+    const activate = source.getSnapshot().props.activate as () => void
+
+    activate()
+
+    expect(activateSpy).toHaveBeenCalledOnce()
+    const absentActivate = service.bindingSource(undefined).getSnapshot().props.activate as () => void
+    expect(() => { absentActivate() }).not.toThrow()
   })
 
   it('rejects foreign and released references before resolving UI sources', () => {
