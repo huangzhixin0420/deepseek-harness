@@ -141,9 +141,11 @@ class FakeSessions implements ISessions {
   readonly fork = vi.fn<ISessions['fork']>(async () => sid('forked'))
   readonly retained: RetainedSession[] = []
   readonly refreshProjections = vi.fn<ISessions['refreshProjections']>(() => Promise.resolve())
+  /** Retain and release calls in the order this navigation made them. */
+  readonly events: string[] = []
   readonly retain = vi.fn<ISessions['retain']>((target) => {
-    const release = vi.fn<() => void>()
     const sessionId = typeof target === 'string' ? target : target.childSessionId
+    const release = vi.fn<() => void>(() => { this.events.push(`release:${sessionId}`) })
     const binding = { sessionId } as SessionReference['binding']
     const reference: SessionReference = {
       sessionId,
@@ -153,6 +155,7 @@ class FakeSessions implements ISessions {
       [Symbol.dispose]: release,
     }
     this.retained.push({ reference, release })
+    this.events.push(`retain:${sessionId}`)
     return reference
   })
   readonly subagentAddress = vi.fn<ISessions['subagentAddress']>()
@@ -276,6 +279,7 @@ interface BenchOptions {
   readonly workspaces?: WorkspaceSnapshot
   readonly sessions?: SessionListState
   readonly configureSessions?: (sessions: FakeSessions) => void
+  readonly recentSessionLimit?: number
 }
 
 function bench(options: BenchOptions = {}) {
@@ -309,6 +313,7 @@ function bench(options: BenchOptions = {}) {
     sessions,
     view.actions,
     notify,
+    options.recentSessionLimit,
   )
   return { ctx, directoryPicker, sessions, uiWorkspace, workspaces, layout, selectPanel, view, notify, requestDraftInitialization }
 }
@@ -1565,6 +1570,139 @@ describe('UiWorkspaceService', () => {
     })
     await expect(b.uiWorkspace.createDirectory('/home/u', 'new')).rejects.toMatchObject({
       rpcError: { code: 'directory-picker/exists' },
+    })
+  })
+
+  describe('recent Session cache', () => {
+    it('keeps the previous Session recent across a round trip without releasing a reference early', () => {
+      const b = bench({ recentSessionLimit: 2 })
+      b.uiWorkspace.openSession(sid('a'))
+      b.uiWorkspace.openSession(sid('b'))
+      // The previous Session's recent reference exists before its main-view one is released.
+      expect(b.sessions.events).toEqual(['retain:a', 'retain:b', 'retain:a', 'release:a'])
+      const [mainA, mainB, recentA] = b.sessions.retained
+      expect(mainA!.release).toHaveBeenCalledOnce()
+      expect(mainB!.release).not.toHaveBeenCalled()
+      expect(recentA!.reference.sessionId).toBe(sid('a'))
+      expect(recentA!.release).not.toHaveBeenCalled()
+
+      b.uiWorkspace.openSession(sid('a'))
+      // Returning reuses the recent Session: its main reference arrives first, then the recent one leaves.
+      expect(b.sessions.events.slice(4)).toEqual(['retain:a', 'release:a', 'retain:b', 'release:b'])
+      expect(b.sessions.retained[3]!.reference.sessionId).toBe(sid('a'))
+      expect(b.sessions.retained[3]!.release).not.toHaveBeenCalled()
+      expect(b.sessions.retained[4]!.reference.sessionId).toBe(sid('b'))
+      expect(b.sessions.retained[4]!.release).not.toHaveBeenCalled()
+    })
+
+    it('evicts the least recently used Session past the limit', () => {
+      const b = bench({ recentSessionLimit: 1 })
+      b.uiWorkspace.openSession(sid('a'))
+      b.uiWorkspace.openSession(sid('b'))
+      b.uiWorkspace.openSession(sid('c'))
+      expect(b.sessions.retain.mock.calls).toEqual([
+        [sid('a'), { source: 'mainView' }],
+        [sid('b'), { source: 'mainView' }],
+        [sid('a'), { source: 'mainViewRecent' }],
+        [sid('c'), { source: 'mainView' }],
+        [sid('b'), { source: 'mainViewRecent' }],
+      ])
+      const live = b.sessions.retained.filter(item => item.release.mock.calls.length === 0)
+      expect(live.map(item => item.reference.sessionId)).toEqual([sid('c'), sid('b')])
+      expect(b.sessions.retained[2]!.reference.sessionId).toBe(sid('a'))
+      expect(b.sessions.retained[2]!.release).toHaveBeenCalledOnce()
+    })
+
+    it('releases the duplicate main reference when the current Session is reopened', () => {
+      const b = bench({ recentSessionLimit: 2 })
+      b.uiWorkspace.openSession(sid('a'))
+      b.uiWorkspace.openSession(sid('a'))
+      expect(b.sessions.retain.mock.calls).toEqual([
+        [sid('a'), { source: 'mainView' }],
+        [sid('a'), { source: 'mainView' }],
+      ])
+      expect(b.sessions.events).toEqual(['retain:a', 'retain:a', 'release:a'])
+      expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+      expect(b.sessions.retained[1]!.release).not.toHaveBeenCalled()
+    })
+
+    it('leaves the main view and recent Sessions untouched when the target reference fails', () => {
+      const b = bench({ recentSessionLimit: 2 })
+      b.uiWorkspace.openSession(sid('a'))
+      b.uiWorkspace.openSession(sid('b'))
+      b.sessions.retain.mockImplementationOnce(() => { throw new Error('open failed') })
+      expect(() => { b.uiWorkspace.openSession(sid('c')) }).toThrow('open failed')
+      expect(b.sessions.retained[1]!.release).not.toHaveBeenCalled()
+      expect(b.sessions.retained[2]!.release).not.toHaveBeenCalled()
+    })
+
+    it('leaves the main view and recent Sessions untouched when Workspace preparation fails', async () => {
+      const b = bench({ recentSessionLimit: 2, workspaces: workspaceState([workspace('a')]) })
+      b.uiWorkspace.openSession(sid('a'))
+      b.uiWorkspace.openSession(sid('b'))
+      await expect(b.uiWorkspace.openWorkspace(wid('a'), () => { throw new Error('preparation failed') }))
+        .rejects.toThrow('preparation failed')
+      expect(b.sessions.retained[1]!.release).not.toHaveBeenCalled()
+      expect(b.sessions.retained[2]!.release).not.toHaveBeenCalled()
+      // The refused target reference is the only one released.
+      expect(b.sessions.retained[3]!.reference.sessionId).toBe(sid('created-a'))
+      expect(b.sessions.retained[3]!.release).toHaveBeenCalledOnce()
+    })
+
+    it('releases a recent Session as soon as it is archived and clears an archived main view', async () => {
+      const b = bench({ recentSessionLimit: 2 })
+      b.workspaces.onArchive = async () => {}
+      b.uiWorkspace.openSession(sid('previous'))
+      b.uiWorkspace.openSession(sid('current'))
+      await b.uiWorkspace.archiveSession(sid('previous'))
+      expect(b.sessions.retained[2]!.reference.sessionId).toBe(sid('previous'))
+      expect(b.sessions.retained[2]!.release).toHaveBeenCalledOnce()
+      expect(b.sessions.retained[1]!.release).not.toHaveBeenCalled()
+
+      await b.uiWorkspace.archiveSession(sid('current'))
+      expect(b.sessions.retained[1]!.release).toHaveBeenCalledOnce()
+    })
+
+    it('drops a recent Session the Host archives, keeping the unarchived one', () => {
+      const b = bench({ recentSessionLimit: 2 })
+      b.uiWorkspace.openSession(sid('recent-a'))
+      b.uiWorkspace.openSession(sid('current'))
+      b.workspaces.list.set(workspaceState())
+      expect(b.sessions.retained[2]!.release).not.toHaveBeenCalled()
+      b.workspaces.list.set(workspaceState([], [sid('recent-a')]))
+      expect(b.sessions.retained[2]!.release).toHaveBeenCalledOnce()
+      expect(b.sessions.retained[1]!.release).not.toHaveBeenCalled()
+    })
+
+    it('releases the main view and every recent Session on disposal', async () => {
+      const b = bench({ recentSessionLimit: 2 })
+      b.uiWorkspace.openSession(sid('a'))
+      b.uiWorkspace.openSession(sid('b'))
+      await b.ctx.fiber.dispose()
+      expect(b.sessions.retained.filter(item => item.release.mock.calls.length === 0)).toEqual([])
+    })
+
+    it('releases each Session as navigation leaves it when the limit is zero', () => {
+      const b = bench({ recentSessionLimit: 0 })
+      b.uiWorkspace.openSession(sid('a'))
+      b.uiWorkspace.openSession(sid('b'))
+      expect(b.sessions.retain.mock.calls).toEqual([
+        [sid('a'), { source: 'mainView' }],
+        [sid('b'), { source: 'mainView' }],
+      ])
+      expect(b.sessions.events).toEqual(['retain:a', 'retain:b', 'release:a'])
+      expect(b.sessions.retained.filter(item => item.release.mock.calls.length === 0)
+        .map(item => item.reference.sessionId)).toEqual([sid('b')])
+    })
+
+    it('clears the main view without dropping recent Sessions when New Session has no target', () => {
+      const b = bench({ recentSessionLimit: 2, workspaces: workspaceState(), sessions: sessionState() })
+      b.uiWorkspace.openSession(sid('a'))
+      b.uiWorkspace.openSession(sid('b'))
+      b.uiWorkspace.startSession()
+      expect(b.sessions.retained[1]!.release).toHaveBeenCalledOnce()
+      expect(b.sessions.retained[2]!.release).not.toHaveBeenCalled()
+      expect(b.selectPanel).toHaveBeenLastCalledWith(null)
     })
   })
 })

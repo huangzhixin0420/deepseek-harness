@@ -8,6 +8,8 @@ import SessionStore from '@deepseek-ai/dsh-session'
 import { LlmAttemptId, ToolCallId, createMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { MessageSource } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionSeq } from '@deepseek-ai/dsh-session/types'
+import { paginate } from '../src/history.ts'
 import { HistoryController } from '../src/history/controller.ts'
 import { WebController } from '../src/web/controller.ts'
 import type { SessionFollowFrame, SessionPage, SessionWireEvent } from '@deepseek-ai/dsh-api-session-controller/types'
@@ -1002,6 +1004,216 @@ describe('Session history raw journal', () => {
       abort.abort()
       await iterator.next()
       await ctx.fiber.dispose()
+    }
+  })
+})
+
+describe('Event-capped history pages', () => {
+  /** Append `count` log-only non-message events, the shape a tool-dense Turn repeats. */
+  function filler(session: Session, turn: number, count: number): void {
+    for (let step = 1; step <= count; step++) session.append('step/start', { turn, step })
+  }
+
+  /** Build one Turn as start, user, assistant, `count` non-message events, then end. */
+  function denseTurn(session: Session, turn: number, count: number): { start: SessionEvent; user: SessionEvent } {
+    const start = session.append('turn/start', { turn })
+    const user = appendUserText(session, `prompt ${turn}`)
+    appendAssistantText(session, `reply ${turn}`, 1, turn)
+    filler(session, turn, count)
+    session.append('turn/end', { turn, reason: { kind: 'completed' } })
+    return { start, user }
+  }
+
+  it('returns at most maxEvents contiguous tail events from a tool-dense Turn', async () => {
+    const { ctx } = await harness()
+    onTestFinished(() => ctx.fiber.dispose())
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    const session = ctx.sessions.create(undefined, { meta: { cwd: '/workspace' } })
+    denseTurn(session, 1, 1200)
+    const tail = session.seq - 1
+
+    const response = await remote.page({
+      address: { kind: 'session', sessionId: session.id },
+      throughSeq: tail,
+      maxMessages: 500,
+      maxEvents: 500,
+    })
+    if (!response.ok) throw new Error('expected a history page')
+    const page = pageEvents(response.value)
+    expect(page).toHaveLength(500)
+    expect(page.map(event => event.seq)).toEqual(
+      Array.from({ length: 500 }, (_value, index) => tail - 499 + index),
+    )
+    expect(response.value.hasMore).toBe(true)
+    expect(response.value.cursor).toBe(tail)
+    expect(page.filter(event => event.type === 'user/message' || event.type === 'assistant/message')).toHaveLength(0)
+  })
+
+  it('stops scanning as soon as the event cap is reached', async () => {
+    const { ctx } = await harness()
+    onTestFinished(() => ctx.fiber.dispose())
+    const session = ctx.sessions.create(undefined, { meta: { cwd: '/workspace' } })
+    denseTurn(session, 1, 1200)
+    const events = [...session.snapshotEvents()]
+    const floor = session.seq - 500
+    const guarded = new Proxy(events, {
+      get(target, property, receiver) {
+        if (property === 'slice') {
+          return (start: number | undefined, end: number | undefined): SessionEvent[] => target.slice(start, end)
+        }
+        if (typeof property === 'string' && /^\d+$/.test(property) && Number(property) < floor) {
+          throw new Error('history scan went below the event cap')
+        }
+        return Reflect.get(target, property, receiver) as SessionEvent
+      },
+    })
+
+    const page = paginate(guarded, undefined, 500, SessionSeq(session.seq - 1), undefined, 500)
+    expect(page.events).toHaveLength(500)
+    expect(page.events[0]?.seq).toBe(floor)
+    expect(page.hasMore).toBe(true)
+  })
+
+  it('caps the page in events when the message budget would reach further back', async () => {
+    const { ctx } = await harness()
+    onTestFinished(() => ctx.fiber.dispose())
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    const session = ctx.sessions.create(undefined, { meta: { cwd: '/workspace' } })
+    session.append('turn/start', { turn: 1 })
+    appendUserText(session, 'prompt')
+    appendAssistantText(session, 'reply', 1)
+    filler(session, 1, 1200)
+    const tail = session.seq - 1
+
+    const capped = await remote.page({
+      address: { kind: 'session', sessionId: session.id },
+      throughSeq: tail,
+      maxMessages: 2,
+      maxEvents: 500,
+    })
+    if (!capped.ok) throw new Error('expected a history page')
+    expect(pageEvents(capped.value)).toHaveLength(500)
+    expect(pageEvents(capped.value)[0]?.seq).toBe(tail - 499)
+    expect(capped.value.hasMore).toBe(true)
+
+    const messageBound = await remote.page({
+      address: { kind: 'session', sessionId: session.id },
+      throughSeq: tail,
+      maxMessages: 2,
+      maxEvents: 5000,
+    })
+    if (!messageBound.ok) throw new Error('expected a history page')
+    expect(pageEvents(messageBound.value)[0]?.seq).toBe(1)
+    expect(pageEvents(messageBound.value)).toHaveLength(tail)
+    expect(messageBound.value.hasMore).toBe(true)
+  })
+
+  it('stops at the Turn minimum unless the event cap fires first', async () => {
+    const { ctx } = await harness()
+    onTestFinished(() => ctx.fiber.dispose())
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    const session = ctx.sessions.create(undefined, { meta: { cwd: '/workspace' } })
+    denseTurn(session, 1, 400)
+    const second = denseTurn(session, 2, 400)
+    denseTurn(session, 3, 400)
+    const tail = session.seq - 1
+
+    const windowed = await remote.page({
+      address: { kind: 'session', sessionId: session.id },
+      throughSeq: tail,
+      maxMessages: 500,
+      maxEvents: 5000,
+      turnWindow: { minMessages: 2, minTurns: 2 },
+    })
+    if (!windowed.ok) throw new Error('expected a history page')
+    expect(pageEvents(windowed.value)[0]?.seq).toBe(second.start.seq)
+    expect(windowed.value.hasMore).toBe(true)
+
+    const capped = await remote.page({
+      address: { kind: 'session', sessionId: session.id },
+      throughSeq: tail,
+      maxMessages: 500,
+      maxEvents: 100,
+      turnWindow: { minMessages: 2, minTurns: 2 },
+    })
+    if (!capped.ok) throw new Error('expected a history page')
+    expect(pageEvents(capped.value)).toHaveLength(100)
+    expect(pageEvents(capped.value)[0]?.seq).toBe(tail - 99)
+  })
+
+  it('keeps the hard event cap over an earlier sourceEventSeqs group start', async () => {
+    const { ctx } = await harness()
+    onTestFinished(() => ctx.fiber.dispose())
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    const session = ctx.sessions.create(undefined, { meta: { cwd: '/workspace' } })
+    const source = session.append('request/context', { provider: 'p', model: 'm' })
+    const laterSource = session.append('request/context', { provider: 'p', model: 'm' })
+    const message = session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'with source' }], source: { kind: 'user' },
+    }), { sourceEventSeqs: [source.seq, laterSource.seq], surfaceOp: 'append' })
+
+    const capped = await remote.page({
+      address: { kind: 'session', sessionId: session.id },
+      throughSeq: message.seq,
+      maxMessages: 1,
+      maxEvents: 2,
+    })
+    if (!capped.ok) throw new Error('expected a history page')
+    expect(pageEvents(capped.value).map(event => event.seq)).toEqual([laterSource.seq, message.seq])
+    expect(capped.value.hasMore).toBe(true)
+
+    const grouped = await remote.page({
+      address: { kind: 'session', sessionId: session.id },
+      throughSeq: message.seq,
+      maxMessages: 1,
+    })
+    if (!grouped.ok) throw new Error('expected a history page')
+    expect(pageEvents(grouped.value).map(event => event.seq)).toEqual([source.seq, laterSource.seq, message.seq])
+    expect(grouped.value.hasMore).toBe(false)
+  })
+
+  it('keeps message-only paging for requests that omit maxEvents', async () => {
+    const { ctx } = await harness()
+    onTestFinished(() => ctx.fiber.dispose())
+    const remote = await createSessionTestRemote(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    const session = ctx.sessions.create(undefined, { meta: { cwd: '/workspace' } })
+    denseTurn(session, 1, 1200)
+    const total = session.seq
+
+    const response = await remote.page({
+      address: { kind: 'session', sessionId: session.id },
+      throughSeq: total - 1,
+    })
+    if (!response.ok) throw new Error('expected a history page')
+    const page = pageEvents(response.value)
+    expect(page).toHaveLength(total)
+    expect(page[0]?.seq).toBe(0)
+    expect(response.value.hasMore).toBe(false)
+  })
+
+  it('applies the event cap to a follow opening snapshot', async () => {
+    const { ctx } = await harness()
+    onTestFinished(() => ctx.fiber.dispose())
+    const session = ctx.sessions.create(undefined, { meta: { cwd: '/workspace' } })
+    denseTurn(session, 1, 1200)
+    const { web } = await controllers(ctx)
+    const abort = new AbortController()
+    const iterator = web.follow({
+      address: { kind: 'session', sessionId: session.id },
+      maxEvents: 300,
+    }, abort.signal)[Symbol.asyncIterator]()
+    try {
+      const first = await iterator.next()
+      if (first.done) throw new Error('expected an opening snapshot')
+      const opening = first.value
+      if (opening.type !== 'snapshot') throw new Error('expected an opening snapshot')
+      expect(opening.records).toHaveLength(300)
+      expect(opening.records.at(-1)?.event.seq).toBe(session.seq - 1)
+      expect(opening.records[0]?.event.seq).toBe(session.seq - 300)
+      expect(opening.hasMore).toBe(true)
+    } finally {
+      abort.abort()
+      await iterator.return?.()
     }
   })
 })

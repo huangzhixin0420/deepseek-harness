@@ -27,6 +27,7 @@ import type {
 } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { RemoteEndpoint } from '@deepseek-ai/dsh-api-remote-access/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import z from '@deepseek-ai/schemastery'
 import { writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { HostObservable, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -118,8 +119,22 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
     workspaceOperation: unknown
+    /** A Session navigation left in the recent cache, kept open so returning to it reuses its history. */
+    mainViewRecent: unknown
   }
 }
+
+/** Recent-Session cache configuration. */
+export interface Config {
+  /**
+   * Sessions the recent cache keeps beside the current main view; 0 releases each
+   * Session as navigation leaves it.
+   */
+  recentSessionLimit?: number
+}
+
+/** Validated recent-Session cache configuration. */
+export const Config: z<Config> = z.object({ recentSessionLimit: z.natural().default(2) })
 
 /** Dictionary namespace owned by this plugin. */
 const NS = 'workspace'
@@ -141,8 +156,9 @@ export const inject = ['contextMenus',
  * ledger. Inject factories return plain callbacks; data reads use the
  * framework's global hooks.
  * @param ctx - client root context.
+ * @param config - validated limit on the Sessions navigation keeps in its recent cache.
  */
-export function apply(ctx: Context): void {
+export function apply(ctx: Context, config: Config = Config({})): void {
   const sessions = ctx.get('sessions') as ISessions
   const workspaces = ctx.get('workspaces') as IWorkspaces
   // One viewing-store instance, created here as ui-layout does for its layout
@@ -156,6 +172,7 @@ export function apply(ctx: Context): void {
   const notify = (toast: RowToast): void => { rowToast.set({ ...toast, seq: ++toastSeq }) }
   const uiWorkspace = new UiWorkspaceService(
     ctx, ctx.remote.directoryPicker, workspaces, sessions, viewInstance.actions, notify,
+    config.recentSessionLimit,
   )
   ctx.slots.provideRoot({
     hooks: { workspaces: workspaces.list },

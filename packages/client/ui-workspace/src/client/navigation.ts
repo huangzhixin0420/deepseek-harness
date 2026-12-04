@@ -162,7 +162,12 @@ export class DirectoryBrowseError extends Error {
   }
 }
 
-/** Implements Workspace archive and directory UI operations. */
+/**
+ * Implements Workspace archive and directory UI operations. The main view owns
+ * one `mainView` reference, and navigation keeps the Sessions it leaves under
+ * `mainViewRecent` up to `recentSessionLimit` of them, so returning to one
+ * reuses its open scope and history instead of reading them again.
+ */
 class UiWorkspaceService extends Service implements UiWorkspace {
   /** The latest in-flight connection per Workspace; a request joins it only when both name the same preset. */
   private readonly connecting = new Map<WorkspaceId, {
@@ -174,6 +179,8 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     {}, { persist: { name: 'dsh.sessions.current' } },
   )
   private mainReference: SessionReference | undefined
+  /** References to the Sessions navigation left; Map order is least recently used first. */
+  private readonly recentReferences = new Map<SessionId, SessionReference>()
   private restorationNavigation: AbortSignal | undefined
 
   /**
@@ -183,6 +190,8 @@ class UiWorkspaceService extends Service implements UiWorkspace {
    * @param sessions - pure Session Controller.
    * @param view - the browser's viewing-store write set (one instance shared with its registration).
    * @param notify - show one notice through the Workspace notice channel.
+   * @param recentSessionLimit - Sessions the recent cache keeps beside the current
+   * main view; 0 releases each Session as navigation leaves it.
    */
   constructor(
     ctx: Context,
@@ -191,6 +200,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     private readonly sessions: ISessions,
     private readonly view: Pick<WorkspaceViewStoreActions, 'pinSessionOrder'>,
     private readonly notify: (toast: RowToast) => void,
+    private readonly recentSessionLimit = 0,
   ) {
     super(ctx, 'uiWorkspace')
     ctx.effect(() => {
@@ -201,6 +211,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
         const reference = this.mainReference
         this.mainReference = undefined
         reference?.release()
+        this.releaseRecent()
       }
     }, 'ui-workspace: Workspace navigation policy')
   }
@@ -382,6 +393,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   async archiveSession(sessionId: SessionId, options: { readonly stopActivity?: boolean } = {}): Promise<void> {
     await this.workspaces.archiveSession(sessionId, options)
     if (this.mainReference?.sessionId === sessionId) this.clearMain()
+    else this.forgetRecent(sessionId)
   }
 
   async unarchiveSession(sessionId: SessionId): Promise<void> {
@@ -432,7 +444,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     let initial: 'waiting' | 'connecting' | 'done' = 'waiting'
     const reconcile = (): void => {
       if (this.lifetime.signal.aborted) return
-      if (this.clearArchivedCurrent()) return
+      if (this.clearArchivedSelection()) return
       if (initial !== 'waiting' || this.restorationNavigation?.aborted === true) return
       const workspace = this.workspaces.list.getSnapshot()
       const sessions = this.sessions.list.getSnapshot()
@@ -503,11 +515,18 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
   }
 
-  /** @returns true when an archived current selection was cleared. */
-  private clearArchivedCurrent(): boolean {
+  /**
+   * Release recent references to Sessions the Host archived and clear an archived
+   * current selection.
+   * @returns true when the archived current selection was cleared.
+   */
+  private clearArchivedSelection(): boolean {
+    const archived = this.workspaces.list.getSnapshot().archivedSessionIds
+    for (const sessionId of [...this.recentReferences.keys()]) {
+      if (archived.includes(sessionId)) this.forgetRecent(sessionId)
+    }
     const current = this.mainReference?.sessionId
-    if (current === undefined
-      || !this.workspaces.list.getSnapshot().archivedSessionIds.includes(current)) return false
+    if (current === undefined || !archived.includes(current)) return false
     this.clearMain()
     return true
   }
@@ -548,8 +567,48 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
     const previous = this.mainReference
     this.mainReference = reference
-    previous?.release()
+    // The target is current now, so its recent reference is redundant.
+    this.forgetRecent(reference.sessionId)
+    if (previous !== undefined) {
+      // A same-id reopen leaves the target reference holding the Session alive.
+      if (previous.sessionId === reference.sessionId || this.recentSessionLimit === 0) previous.release()
+      else this.rememberRecent(previous)
+    }
     if (panel === 'reveal') this.ctx.layout.selectPanel(null)
+  }
+
+  /**
+   * Keep the Session navigation left: acquire its `mainViewRecent` reference
+   * before releasing the `mainView` one, so the Session never loses its last
+   * reference, then release the least recently used entry past the limit.
+   */
+  private rememberRecent(previous: SessionReference): void {
+    try {
+      const recent = this.sessions.retain(previous.sessionId, { source: 'mainViewRecent' })
+      this.recentReferences.set(recent.sessionId, recent)
+    } finally {
+      previous.release()
+    }
+    for (const [sessionId, reference] of this.recentReferences) {
+      if (this.recentReferences.size <= this.recentSessionLimit) break
+      this.recentReferences.delete(sessionId)
+      reference.release()
+    }
+  }
+
+  /** Release this owner's recent reference to `sessionId`, when it holds one. */
+  private forgetRecent(sessionId: SessionId): void {
+    const reference = this.recentReferences.get(sessionId)
+    if (reference === undefined) return
+    this.recentReferences.delete(sessionId)
+    reference.release()
+  }
+
+  /** Release every recent reference; owner disposal drops the main view as well. */
+  private releaseRecent(): void {
+    const references = [...this.recentReferences.values()]
+    this.recentReferences.clear()
+    for (const reference of references) reference.release()
   }
 
 }

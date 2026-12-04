@@ -12,8 +12,8 @@
   en: 4f2d50107db6c4f8
   zh: ea7ccfcce8f1849e
 /deepseek-ai-dsh-client-ui-chat/table-of-contents:
-  en: 41cd21266011d571
-  zh: 3172d1a2acbb27b7
+  en: 0d636f62c0cfdd54
+  zh: 329e26de69b3452a
 /deepseek-ai-dsh-client-ui-chat/reference-previews:
   en: c07a50787d77a7cd
   zh: 70ee4e32d664e88e
@@ -36,8 +36,11 @@
   en: f6d8bbae13a1a8f8
   zh: 96c8f400c215e33d
 /deepseek-ai-dsh-client-ui-chat/scroll-ownership:
-  en: 1b12aa6c505dde3b
-  zh: 88e1654dd63816d7
+  en: d446f322b36a36da
+  zh: d34110863fe9a22f
+/deepseek-ai-dsh-client-ui-chat/offscreen-row-rendering:
+  en: f525e9dda9af3d47
+  zh: 6a900c3a04bd1c6c
 /deepseek-ai-dsh-client-ui-chat/model-experience:
   en: c17b4dd43a61c569
   zh: f7414309810c3a08

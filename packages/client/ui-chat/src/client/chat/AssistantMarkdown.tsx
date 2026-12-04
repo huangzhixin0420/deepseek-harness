@@ -27,6 +27,16 @@ export function localPathMediaUrl(base: string, value: string): string | undefin
   return fileMediaUrl(base, path)
 }
 
+/**
+ * Stateless local-path image vocabulary for every mount: each resolution reads
+ * the current document base, so one module-level instance keeps settled
+ * Markdown reusable across session switches (a per-mount object would miss the
+ * cross-mount render cache).
+ */
+const PATH_IMAGES: MarkdownPathImages = {
+  resolve: value => localPathMediaUrl(document.baseURI, value),
+}
+
 export interface AssistantMarkdownProps extends
   Pick<PropsRenderSlots<'conversation.chat.reasoning.body' | 'conversation.chat.message.images'>, 'renderSlot'>,
   Pick<ChatNodeOwnerProps, 'loadImage'> {
@@ -62,10 +72,6 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({
   // Stable per locale revision (t identity changes on switch): a fresh object
   // per render would rebuild MarkdownText's component table every chunk.
   const labels = useMemo(() => markdownLabels(t), [t])
-  // MarkdownText memoizes its vocabulary; keep its identity stable across renders.
-  const pathImages = useMemo<MarkdownPathImages>(() => {
-    return { resolve: value => localPathMediaUrl(document.baseURI, value) }
-  }, [])
   const last = blocks.length - 1
   // Tool-call heads render as tool rows in the chat view's grouping pass, so
   // a node that is only those heads (or empty) would paint an empty root
@@ -89,7 +95,7 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({
             streaming={streaming}
             labels={labels}
             fileMentions={mentions}
-            pathImages={pathImages}
+            pathImages={PATH_IMAGES}
             textInteractionSource={textInteractionSource}
           />,
         )

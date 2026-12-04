@@ -13,7 +13,7 @@ import type { HostObservable, PropsRenderSlots, StoredEntry } from '@deepseek-ai
 import type { ShortcutCommand } from '@deepseek-ai/dsh-client-shortcuts/client'
 import { RemoteError, StaticRemoteAccess, TestRemote } from '@deepseek-ai/dsh-client-test-runtime'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
-import { apply, inject } from '@deepseek-ai/dsh-client-ui-workspace/client'
+import { apply, Config, inject } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { WorkspaceBrowserInjected, WorkspacePickerInjected } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import {
   type ArchiveSessionInjected, menuOpenStateFactory, type PinSessionInjected,
@@ -237,6 +237,32 @@ const settled = (): Promise<void> => new Promise((resolve) => { setTimeout(resol
 describe('ui-workspace apply', () => {
   it('keeps the host Loader entry inert', () => {
     expect(hostApply).not.toThrow()
+  })
+
+  it('keeps recent Sessions beside the main view under the configured limit', async () => {
+    expect(Config({}).recentSessionLimit).toBe(2)
+    expect(Config({ recentSessionLimit: 0 }).recentSessionLimit).toBe(0)
+
+    const recent = await bench()
+    onTestFinished(() => recent.ctx.fiber.dispose())
+    await recent.ctx.plugin({ inject: [...inject], apply }).await()
+    recent.ctx.uiWorkspace.openSession(sid('a'))
+    recent.ctx.uiWorkspace.openSession(sid('b'))
+    expect(recent.retain.mock.calls).toEqual([
+      [sid('a'), { source: 'mainView' }],
+      [sid('b'), { source: 'mainView' }],
+      [sid('a'), { source: 'mainViewRecent' }],
+    ])
+
+    const plain = await bench()
+    onTestFinished(() => plain.ctx.fiber.dispose())
+    await plain.ctx.plugin({ inject: [...inject], apply }, { recentSessionLimit: 0 }).await()
+    plain.ctx.uiWorkspace.openSession(sid('a'))
+    plain.ctx.uiWorkspace.openSession(sid('b'))
+    expect(plain.retain.mock.calls).toEqual([
+      [sid('a'), { source: 'mainView' }],
+      [sid('b'), { source: 'mainView' }],
+    ])
   })
 
   it('declares the services it drives', () => {

@@ -479,7 +479,13 @@ export interface SessionPageRequest {
   readonly throughSeq?: number
   readonly beforeSeq?: number
   readonly maxMessages?: number
-  /** Stop at a Turn start after both minima, unless maxMessages or history exhaustion wins. */
+  /**
+   * Hard cap on page length in contiguous events. The page keeps at most this
+   * many trailing events and may end inside a partial Turn; omission retains
+   * message-only paging.
+   */
+  readonly maxEvents?: number
+  /** Stop at a Turn start after both minima, unless maxMessages, maxEvents, or history exhaustion wins. */
   readonly turnWindow?: {
     /** Minimum append-origin user/assistant messages; must not exceed maxMessages. */
     readonly minMessages: number
@@ -489,7 +495,7 @@ export interface SessionPageRequest {
 }
 
 /** One live event request for a durable Session address. */
-export interface SessionFollowRequest extends Pick<SessionPageRequest, 'maxMessages' | 'turnWindow'> {
+export interface SessionFollowRequest extends Pick<SessionPageRequest, 'maxMessages' | 'maxEvents' | 'turnWindow'> {
   readonly address: SessionAddress
   /** Request background activation; omission leaves the read passive. */
   readonly activate?: boolean

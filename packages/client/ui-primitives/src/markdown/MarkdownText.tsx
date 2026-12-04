@@ -5,7 +5,9 @@
  * React elements and only the source tail behind them re-parses per chunk,
  * so per-chunk work tracks the tail size instead of the whole reply. Frozen
  * blocks keep their source-offset keys when they cross the freeze boundary,
- * so React reconciles instead of remounting. Known deviation while
+ * so React reconciles instead of remounting. Settled messages are cached
+ * across mounts, so returning to a session re-parses nothing it already
+ * rendered. Known deviation while
  * streaming: a reference-style link or footnote whose definition sits on the
  * other side of the freeze boundary renders literally until the settled
  * full parse self-heals it.
@@ -17,6 +19,7 @@ import clsx from 'clsx'
 import { copyKatexAsTex } from './copy-tex.ts'
 import { IncrementalMarkdownParser } from './incremental.ts'
 import { parseGfm, parseGfmWithMath } from './parse.ts'
+import { settledRender } from './settled-render-cache.ts'
 import {
   collectReferenceTargets, createReferenceTargets, renderBlocks, renderFootnoteSection,
   wrapBlockChildren,
@@ -168,7 +171,11 @@ class StreamingRenderer {
  * displayable URLs its resolver vouches for. Those two vocabularies are the
  * single streaming gate — they apply to settled renders only, because a
  * streaming message's vocabulary is not final and frozen cached elements
- * must not bake in handlers that could go stale. A surrounding
+ * must not bake in handlers that could go stale. Settled renders are cached
+ * across mounts by source, localized labels, `omitHtml`, and both vocabulary
+ * identities, so a remounted transcript reuses its finished elements while a
+ * different locale, HTML policy, or session vocabulary misses; streaming
+ * passes never enter that cache. A surrounding
  * `MarkdownDelegateProvider` can delegate ordinary HTTP(S) activation while
  * modified clicks retain native behavior. `variant="compact"` uses secondary
  * text sizing, uniform bold headings, and tight block spacing; the default
@@ -203,7 +210,8 @@ export const MarkdownText = memo(function MarkdownText({
   const children = useMemo(() => {
     if (!streaming) {
       streamRef.current = null
-      return renderSettled(text, labels, fileMentions, pathImages, omitHtml)
+      return settledRender(text, labels, fileMentions, pathImages, omitHtml,
+        () => renderSettled(text, labels, fileMentions, pathImages, omitHtml))
     }
     if (streamRef.current === null || streamLabelsRef.current !== labels || streamRef.current.omitHtml !== omitHtml) {
       streamRef.current = new StreamingRenderer(labels, omitHtml)

@@ -542,12 +542,14 @@ describe('Session Client stream adapters', () => {
       failed: vi.fn(),
     })
 
-    await stream.open({ maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } })
+    await stream.open({ maxEvents: 500, maxMessages: 50, turnWindow: { minMessages: 20, minTurns: 2 } })
     await vi.waitFor(() => { expect(changes).toHaveLength(2) })
     await stream.prepend({ beforeSeq: 2, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } })
 
+    // The opening follow keeps the event cap; an older page keeps only its message window.
     expect(remote.followRequests).toEqual([{
-      address: ADDRESS, activate: true, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 },
+      address: ADDRESS, activate: true, assistantStream: true,
+      maxEvents: 500, maxMessages: 50, turnWindow: { minMessages: 20, minTurns: 2 },
     }])
     expect(remote.pageRequests).toEqual([
       { address: ADDRESS, throughSeq: 4, beforeSeq: 2, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
@@ -581,12 +583,18 @@ describe('Session Client stream adapters', () => {
       failed: vi.fn(),
     })
 
-    await stream.open({ maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } })
+    await stream.open({ maxEvents: 500, maxMessages: 50, turnWindow: { minMessages: 20, minTurns: 2 } })
     await vi.waitFor(() => { expect(remote.followRequests).toHaveLength(2) })
 
     expect(remote.followRequests).toEqual([
-      { address: ADDRESS, activate: true, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
-      { address: ADDRESS, activate: true, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
+      {
+        address: ADDRESS, activate: true, assistantStream: true,
+        maxEvents: 500, maxMessages: 50, turnWindow: { minMessages: 20, minTurns: 2 },
+      },
+      {
+        address: ADDRESS, activate: true, assistantStream: true,
+        maxEvents: 500, maxMessages: 50, turnWindow: { minMessages: 20, minTurns: 2 },
+      },
     ])
     expect(remote.pageRequests).toEqual([])
     expect(changes.map(change => change.type)).toEqual(['replace', 'append', 'replace'])
@@ -623,7 +631,13 @@ describe('Session Client stream adapters', () => {
     await stream.dispose()
   })
 
-  it.each([{}, { maxMessages: 50 }, { maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } }])('repairs a live gap preserving history limits %j', async (request) => {
+  it.each([
+    {},
+    { maxMessages: 50 },
+    { maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
+    { maxEvents: 7 },
+    { maxEvents: 500, maxMessages: 50, turnWindow: { minMessages: 20, minTurns: 2 } },
+  ])('repairs a live gap preserving history limits %j', async (request) => {
     const remote = new ScriptedSessionRemote(
       [{ frames: [snapshot(0, [entry(0)]), entry(2)], hold: true }],
       [{ ok: true, value: page([entry(0), entry(1), entry(2)]) }],

@@ -191,12 +191,35 @@ describe('paging', () => {
     await session.open()
     await session.loadOlder()
     const snapshot = session.getSnapshot()
-    expect(mock.log.requests(FOLLOW)).toMatchObject([{ maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } }])
+    // The opening request caps the first screen in events; loadOlder keeps the
+    // message-only window and never inherits the event cap.
+    expect(mock.log.requests(FOLLOW)).toEqual([{
+      address: ADDRESS, activate: true, assistantStream: true,
+      maxEvents: 500, maxMessages: 50, turnWindow: { minMessages: 20, minTurns: 2 },
+    }])
     expect(mock.log.requests(PAGE)).toEqual([
       { address: ADDRESS, throughSeq: 11, beforeSeq: 6, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
     ])
     expect(snapshot.hasMore).toBe(false)
     expect(eventSeqs(session)).toEqual([...older, ...newer].map(event => event.seq))
+  })
+
+  it('reconnects the opening window with the same event cap and leaves older pages uncapped', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    await session.open()
+    await session.resync()
+    expect(mock.log.requests(FOLLOW)).toHaveLength(2)
+    expect(mock.log.requests(FOLLOW)).toEqual([
+      {
+        address: ADDRESS, activate: true, assistantStream: true,
+        maxEvents: 500, maxMessages: 50, turnWindow: { minMessages: 20, minTurns: 2 },
+      },
+      {
+        address: ADDRESS, activate: true, assistantStream: true,
+        maxEvents: 500, maxMessages: 50, turnWindow: { minMessages: 20, minTurns: 2 },
+      },
+    ])
+    expect(mock.log.requests(PAGE)).toEqual([])
   })
 
   it('stages one page without hiding live events and consumes it once', async ({ mock, start }) => {
@@ -684,7 +707,7 @@ describe('prompt and cancel errors', () => {
     expect(steered).toEqual({ ok: true, value: { accepted: true } })
     expect(cancelled).toEqual({ ok: true, value: { accepted: true } })
     expect(mock.log.requests(FOLLOW)).toEqual([
-      { address: { kind: 'subagent', ...CHILD }, activate: true, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
+      { address: { kind: 'subagent', ...CHILD }, activate: true, assistantStream: true, maxEvents: 500, maxMessages: 50, turnWindow: { minMessages: 20, minTurns: 2 } },
     ])
     expect(mock.log.requests(PAGE)).toEqual([])
     // The prompt mode crosses the wire as the request's delivery.
@@ -792,7 +815,7 @@ describe('prompt and cancel errors', () => {
     expect(mock.log.requests('subagents/prompt')).toMatchObject([{ childSessionId: SID }])
     expect(mock.log.calls('subagents/interruptByUser').map(call => call.args)).toEqual([[SID]])
     expect(mock.log.requests(FOLLOW)).toEqual([
-      { address: { kind: 'subagent', ...CHILD, mode: 'one-shot' }, activate: true, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
+      { address: { kind: 'subagent', ...CHILD, mode: 'one-shot' }, activate: true, assistantStream: true, maxEvents: 500, maxMessages: 50, turnWindow: { minMessages: 20, minTurns: 2 } },
     ])
     expect(mock.log.requests(PAGE)).toEqual([])
     expect(mock.log.requests('session/cancel')).toEqual([])

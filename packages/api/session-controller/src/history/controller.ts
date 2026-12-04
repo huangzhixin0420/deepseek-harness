@@ -222,6 +222,7 @@ export function history(observation: SessionObservation, request: Omit<SessionPa
     request.maxMessages,
     cursor,
     request.turnWindow,
+    request.maxEvents,
   )
   return { cursor, records: pageRecords(page.events), hasMore: page.hasMore }
 }

@@ -103,6 +103,18 @@
   min-width: 0;
 }
 
+/* Rows scrolled out of the viewport skip layout and paint; the browser keeps
+   their place in the flow at the block size they last rendered, or at the 800px
+   fallback before a row has ever been on screen. Only the block axis is
+   constrained: inline size still comes from the column, so widths and the
+   line-breaking of a row never change. `:not([hidden])` leaves collapsed
+   `hidden="until-found"` rows on the UA's own content-visibility: hidden, which
+   keeps their contents out of rendering while the searchable box stays. */
+.flowItem:not([hidden]) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 800px;
+}
+
 /* Bottom room: sized by the viewport owner while rows above the reader close,
    given back only as later content grows into it. */
 .turnSpacer {

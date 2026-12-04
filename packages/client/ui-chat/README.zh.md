@@ -24,6 +24,7 @@ kind: "package-reference"
 - [轮次过程折叠](#turn-process-folding)
 - [分组渲染](#grouped-rendering)
 - [滚动归属](#scroll-ownership)
+- [离屏行渲染](#offscreen-row-rendering)
 - [模型体验](#model-experience)
 - [已知限制与暂缓事项](#known-limitations-and-deferred-work)
 - [开发备注](#dev-note)
@@ -199,6 +200,13 @@ Chat view 在标记了 `data-text-interaction-source` 的业务节点上检测�
 `ctx.uiConversation.interactions` 将有效手势分发给插件注册项，并把对应组件交给 Chat view。操作展示位置在已有 Chat 列内绝对定位，限制在 composer seat 及其 dock 上方。外层容器保留组件的外描边与阴影，内部滚动由组件负责。选区滚出该可见范围时暂时隐藏操作，滚回后恢复。Chat 负责视口可见性、定位、外部指针按下、Escape、新选区、来源失效与卸载清理；主动关闭保留浏览器选区，布局变化不会重新打开操作。[Message quotes](../../session/message-quotes/README.zh.md) 负责引用的接管条件和插入。
 
 Markdown 文件、链接、图片、引用 chip 和工具文件控件将明确的右键目标转发给 [ui-context-menu](../ui-context-menu/README.zh.md)。文件目标保留工作目录和行号；普通链接点击仍遵循配置的打开偏好。
+
+<a id="offscreen-row-rendering"></a>
+## 离屏行渲染
+
+流程行使用 `content-visibility: auto`：滚出视口的行跳过自身的布局与绘制。`contain-intrinsic-block-size: auto 800px` 让这些行仍占据流中的位置——已渲染过的行沿用上次实测的块尺寸，首次绘制前的行按 800px 占位。约束只作用于块方向：行内尺寸仍由消息列决定，宽度与换行都不变，也不使用同时约束两个方向的 `contain-intrinsic-size` 简写。
+
+行进入视口即恢复渲染，内容在同一帧内可见。行连同会话键保留在 DOM 中，因此文本选择、锚点查找与浏览器查找仍能定位到它们；查找命中的行会进入视口并恢复布局。折叠为 `hidden="until-found"` 的行仍保留浏览器的 `content-visibility: hidden` 盒子，空 Seat 保持零高，运行状态永远不会被跳过。
 
 <a id="model-experience"></a>
 ## 模型体验

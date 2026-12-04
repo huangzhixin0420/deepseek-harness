@@ -24,6 +24,7 @@ File-mention providers receive the viewed Session ID with the closing-turn owner
 - [Turn Process Folding](#turn-process-folding)
 - [Grouped rendering](#grouped-rendering)
 - [Scroll ownership](#scroll-ownership)
+- [Offscreen row rendering](#offscreen-row-rendering)
 - [Model Experience](#model-experience)
 - [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
 - [Dev Note](#dev-note)
@@ -199,6 +200,13 @@ The Chat view detects selection and context-menu gestures on business nodes mark
 `ctx.uiConversation.interactions` dispatches eligible gestures to plugin registrations and supplies their component to the Chat view. The action surface is absolutely positioned inside the existing Chat column, above the composer seat and its dock. Its wrapper preserves the component's outer stroke and shadow; components own internal scrolling. Scrolling the selection outside that visible region temporarily hides the surface; returning restores it. Chat owns viewport visibility, placement, outside pointer presses, Escape, new selections, source invalidation, and disposal; explicit dismissal preserves browser selection and layout changes do not reopen the surface. [Message quotes](../../session/message-quotes/README.md) owns quotation eligibility and insertion.
 
 Markdown files, links, images, reference chips, and tool-file controls forward explicit right-click targets to [ui-context-menu](../ui-context-menu/README.md). File targets retain their working directory and line; ordinary link clicks retain the configured opening preference.
+
+<a id="offscreen-row-rendering"></a>
+## Offscreen row rendering
+
+Flow rows use `content-visibility: auto`, so a row scrolled past the viewport skips its own layout and paint work. `contain-intrinsic-block-size: auto 800px` keeps its place in the flow: a row that already rendered reuses the block size it measured, while 800px covers a row before its first paint. Only the block axis is constrained — inline size still comes from the message column, so no row changes width or line breaking, and the two-axis `contain-intrinsic-size` shorthand is not used.
+
+A row that enters the viewport renders again, and its contents become visible in that same frame. Rows stay in the DOM with their Session keys, so selection, anchor lookup, and browser find still address them; a find match brings its row into the viewport, which restores its layout. Collapsed `hidden="until-found"` rows keep the browser's `content-visibility: hidden` box, empty Seats keep their zero height, and the running status is never skipped.
 
 <a id="model-experience"></a>
 ## Model Experience

@@ -595,6 +595,10 @@ describe('Session history and Web follow', () => {
       { address, throughSeq: -1, beforeSeq: 1.5 },
       { address, throughSeq: -1, maxMessages: 0 },
       { address, throughSeq: -1, maxMessages: 1.5 },
+      { address, throughSeq: -1, maxEvents: 0 },
+      { address, throughSeq: -1, maxEvents: -1 },
+      { address, throughSeq: -1, maxEvents: 1.5 },
+      { address, throughSeq: -1, maxEvents: Number.MAX_SAFE_INTEGER + 1 },
       { address, throughSeq: -1, turnWindow: { minMessages: 0, minTurns: 2 } },
       { address, throughSeq: -1, turnWindow: { minMessages: 1.5, minTurns: 2 } },
       { address, throughSeq: -1, turnWindow: { minMessages: 51, minTurns: 2 } },
@@ -619,6 +623,10 @@ describe('Session history and Web follow', () => {
     }, signal())).rejects.toMatchObject({ code: 'SESSION_QUERY_CORRUPT_SESSION' })
     for (const maxMessages of [0, 0.5]) {
       const iterator = web.follow({ address, maxMessages }, signal())[Symbol.asyncIterator]()
+      await expect(iterator.next()).rejects.toMatchObject({ code: 'gateway/bad-request' })
+    }
+    for (const maxEvents of [0, -1, 0.5]) {
+      const iterator = web.follow({ address, maxEvents }, signal())[Symbol.asyncIterator]()
       await expect(iterator.next()).rejects.toMatchObject({ code: 'gateway/bad-request' })
     }
     for (const turnWindow of [
