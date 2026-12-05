@@ -8,11 +8,11 @@ import { afterEach, describe, expect, vi } from 'vitest'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session/types'
-import type { SessionId } from '@deepseek-ai/dsh-api-remotes/client'
+import type { RemoteResult, SessionId } from '@deepseek-ai/dsh-api-remotes/client'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { createClientTest, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
 import type { PendingSubmissionRetirement } from '../src/client/contract/session.ts'
-import type { SessionRequestId } from '../src/types.ts'
+import type { SessionPromptValue, SessionRequestId } from '../src/types.ts'
 import { ev, historyValue } from './event-script.client.ts'
 import { sessionBench } from './remote/bench.client.ts'
 import {
@@ -147,7 +147,7 @@ describe('beginSubmission', () => {
     const handle = session.beginSubmission({
       mode: 'queue', text: '已入档', attachments: [], onAccept, onRetire,
     })
-    const receipt = Promise.withResolvers<{ ok: false; error: RemoteError }>()
+    const receipt = Promise.withResolvers<RemoteResult<SessionPromptValue>>()
     mock.remote.session.prompt.mockImplementationOnce(() => receipt.promise)
     const inFlight = session.prompt([{ type: 'text', text: '已入档' }], 'queue', undefined, handle.requestId)
     await pushEvent(mock, promptEvent(SessionSeq(0), handle.requestId))
@@ -210,7 +210,7 @@ describe('beginSubmission', () => {
     const session = await sessionBench(mock, start, SID)
     await session.open()
     session.projections.apply('inbox', { 'next-turn': [], 'next-step': [] }, -1)
-    const receipt = Promise.withResolvers<{ ok: false; error: RemoteError }>()
+    const receipt = Promise.withResolvers<RemoteResult<SessionPromptValue>>()
     mock.remote.session.prompt.mockImplementationOnce(() => receipt.promise)
     const handle = session.beginSubmission({ mode: 'queue', text: '先受理', attachments: [] })
     const inFlight = session.prompt([{ type: 'text', text: '先受理' }], 'queue', undefined, handle.requestId)

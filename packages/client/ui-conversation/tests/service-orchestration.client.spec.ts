@@ -11,6 +11,7 @@ import { makeTranslate, RemoteError, SlotTestRuntime } from '@deepseek-ai/dsh-cl
 import type {
   BeginSubmissionInput, PendingSubmissionRetirement,
 } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { RemoteResult } from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { ComposerBlockRegistry } from '../src/client/input/blocks.ts'
 import { InputHub } from '../src/client/input/hub.ts'
@@ -49,7 +50,7 @@ async function bench(maxConcurrentFileUploads = 2) {
   }
   const prompt = vi.fn((
     _content?: unknown, _mode?: unknown, _signal?: AbortSignal, _rpcId?: string,
-  ) => Promise.resolve({ ok: true as const, value: { accepted: true as const } }))
+  ): Promise<RemoteResult<{ accepted: true }>> => Promise.resolve({ ok: true as const, value: { accepted: true as const } }))
   const updateQueue = vi.fn(() => Promise.resolve({ ok: true as const, value: { accepted: true as const } }))
   const cancel = vi.fn(() => Promise.resolve({ ok: true as const, value: { accepted: true as const } }))
   const loadOlder = vi.fn(() => Promise.resolve())
@@ -918,7 +919,7 @@ describe('sendSession submission echo', () => {
     const b = await echoBench()
     try {
       const session = b.runtime.sessions.binding('s1')!.session
-      const receipt = Promise.withResolvers<{ ok: false; error: RemoteError }>()
+      const receipt = Promise.withResolvers<RemoteResult<{ accepted: true }>>()
       b.prompt.mockImplementationOnce(() => receipt.promise)
       const sending = b.root.sendSession(session, '已受理', [], 'queue')
       const echo = await b.begun

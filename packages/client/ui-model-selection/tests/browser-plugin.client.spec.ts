@@ -612,7 +612,7 @@ describe('ui-model-selection subagent model seat', () => {
     const b = await bench()
     try {
       b.mint('child')
-      b.address('child')
+      b.address(sid('child'))
       const face = b.seat().inject!(sid('child'))
       // An addressed subagent session keeps the composer seat, now read-only.
       expect(face.available).toBe(false)
@@ -646,8 +646,8 @@ describe('ui-model-selection subagent model seat', () => {
     try {
       b.mint('a')
       b.mint('b')
-      b.address('a')
-      b.address('b')
+      b.address(sid('a'))
+      b.address(sid('b'))
       const first = b.seat().inject!(sid('a'))
       const second = b.seat().inject!(sid('b'))
       expect(first.available).toBe(false)
