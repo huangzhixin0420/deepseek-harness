@@ -1,5 +1,6 @@
 /* Child session header: the route its latest model request actually used.
-   Passive chrome, so it yields before interactive header actions shrink. */
+   Passive chrome, so it yields before interactive header actions shrink —
+   but the model name is the point of the label and survives every width. */
 
 .label {
   display: inline-flex;
@@ -37,8 +38,20 @@
   color: var(--dsw-alias-label-secondary);
 }
 
+/* Phone-width headers keep the model: only the passive qualifiers drop, and
+   the name ellipsizes inside the remaining actions width. */
 @container (max-width: 540px) {
   .label {
+    max-width: 168px;
+  }
+
+  .icon,
+  .provider,
+  .separator {
     display: none;
+  }
+
+  .model {
+    flex: 1 1 auto;
   }
 }

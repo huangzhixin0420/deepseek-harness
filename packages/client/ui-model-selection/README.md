@@ -65,7 +65,7 @@ The session-scoped `conversation.input.model.options` list slot appends controls
 
 ### Subagent header model label
 
-An addressed subagent session's header shows a compact read-only label naming the provider and model its latest recorded model request actually used. It reads `used` from the session's resident directory, which folds the same durable `modelSelection` projection as the composer seat: a pending switch is not named until a request records it, and a child that has not issued a request yet shows no label rather than the Host default. The parent session header renders nothing. Catalog display names appear while the provider/model pair is still present; otherwise the recorded ids appear verbatim, so an unknown model is never renamed. Long labels ellipsize, and the label hides below 540px. It has no control: addressed subagent sessions expose no model selection.
+An addressed subagent session's header shows a compact read-only label naming the provider and model its latest recorded model request actually used. It reads `used` from the session's resident directory, which folds the same durable `modelSelection` projection as the composer seat: a pending switch is not named until a request records it, and a child that has not issued a request yet shows no label rather than the Host default. The parent session header renders nothing. Catalog display names appear while the provider/model pair is still present; otherwise the recorded ids appear verbatim, so an unknown model is never renamed. Long labels ellipsize; below 540px the icon, provider, and separator drop so the model name stays visible. It has no control: addressed subagent sessions expose no model selection.
 
 -----
 

@@ -18,7 +18,9 @@ Status: implemented
 
 ## 测试
 
-`packages/client/ui-model-selection/tests/subagent-model-label.client.spec.tsx` 覆盖目录名称、账号提供方本地化、提供方／模型离开目录后的原始 ID 回退、已知提供方下的未知模型、仅有提供方、无已记录请求与空提供方的隐藏、父会话页头不变，以及每个会话目录隔离且切换实时更新。
+`packages/client/ui-model-selection/tests/subagent-model-label.client.spec.tsx` 覆盖目录名称、账号提供方本地化、提供方／模型离开目录后的原始 ID 回退、已知提供方下的未知模型、仅有提供方、无已记录请求与空提供方的隐藏、父会话页头不变，每个会话目录隔离且切换实时更新。
+
+`packages/client/ui-model-selection/tests/subagent-model-label-styles.client.spec.ts` 固定窄屏样式合约：模型名始终可见，仅被动的图标、提供方与分隔符退让。
 
 `packages/client/ui-model-selection/tests/browser-plugin.client.spec.ts` 覆盖注册（组件、id、order、locale）、在 `current` 仍为 Host 默认值时由 `lastUsed` 派生 `used`、不发生目录或选择 RPC，以及每个子会话各有一份目录。
 

@@ -22,6 +22,8 @@ Catalog display names resolve from the directory's last good provider groups; an
 
 `packages/client/ui-model-selection/tests/browser-plugin.client.spec.ts` pins the registration (component, id, order, locale), the `used` derivation from `lastUsed` while `current` still holds the Host default, the absence of catalog or select RPCs, and one directory per child session.
 
+`packages/client/ui-model-selection/tests/subagent-model-label-styles.client.spec.ts` pins the narrow-header stylesheet contract: the model name stays visible while only the passive icon, provider, and separator drop.
+
 ## Alternatives considered
 
 **Read the existing `current` selection.** Rejected: it falls back to the Host catalog default, fabricating a route for a subagent that has not run yet — exactly the no-real-data case.
