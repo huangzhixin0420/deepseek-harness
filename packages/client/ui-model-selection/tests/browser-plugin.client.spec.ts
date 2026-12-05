@@ -21,6 +21,8 @@ import { ReasoningEffortId } from '@deepseek-ai/dsh-llm/brand'
 import type { CommandContribution, PopupSelectSpec, SelectOption } from '@deepseek-ai/dsh-client-ui-commands/client'
 import type { ModelSelectInjected } from '../src/client/slots.ts'
 import { apply, inject } from '../src/client/index.ts'
+import { SubagentModelLabel } from '../src/client/SubagentModelLabel.tsx'
+import type { SubagentModelLabelInjected } from '../src/client/SubagentModelLabel.tsx'
 import { zh } from '../src/client/locales.ts'
 
 const sid = (k: string): SessionId => k as SessionId
@@ -121,14 +123,19 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
       return () => { contribution = undefined }
     },
   })
-  const seats = new Map<string, {
-    inject: ((sessionId: SessionId) => ModelSelectInjected) | undefined
-    locale: string | undefined
-  }>()
+  type Registered = {
+    name: string
+    id?: string
+    order?: number
+    locale?: string
+    inject?: (sessionId: SessionId) => unknown
+    component?: unknown
+  }
+  const seats = new Map<string, Registered>()
   ctx.provide('slots', {
     inject(_name: string, callback: () => () => void) { return callback() },
-    register(options: { name: string; locale?: string; inject?: (sessionId: SessionId) => ModelSelectInjected }) {
-      seats.set(options.name, { inject: options.inject, locale: options.locale })
+    register(options: Registered, component?: unknown) {
+      seats.set(options.name, { ...options, component })
       return () => { seats.delete(options.name) }
     },
   })
@@ -188,7 +195,11 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
       if (ui.kind !== 'popupSelect') throw new Error('expected the popupSelect kind')
       return ui
     },
-    seat: () => seats.get('conversation.input.model')!,
+    seat: () => seats.get('conversation.input.model')! as unknown as {
+      inject: ((sessionId: SessionId) => ModelSelectInjected) | undefined
+      locale?: string
+    },
+    header: () => seats.get('conversation.session.header.actions')!,
     hostCurrent: () => selected,
     rejectSelection: () => {
       selectionFailure = new RemoteError('session/writer-held', 'writer held', { sessionId: sid('owned') })
@@ -587,4 +598,70 @@ it.each([false, true])('reports accepted switches with blank=%s and no refused s
     await face.select({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
     expect(b.track).not.toHaveBeenCalled()
   } finally { await scope.fiber.dispose(); await b.ctx.fiber.dispose() }
+})
+
+describe('ui-model-selection subagent header label', () => {
+  it('registers the child header label as read-only model chrome', async () => {
+    const b = await bench()
+    try {
+      const header = b.header()
+      expect(header.component).toBe(SubagentModelLabel)
+      expect(header.id).toBe('subagent-model')
+      expect(header.order).toBe(-5)
+      expect(header.locale).toBe('model')
+      expect(header.inject).toBeTypeOf('function')
+    } finally {
+      await b.ctx.fiber.dispose()
+    }
+  })
+
+  it('derives the actual route from the recorded request without loading or selecting', async () => {
+    const b = await bench()
+    try {
+      b.mint('child')
+      b.address('child')
+      const face = b.header().inject!(sid('child')) as SubagentModelLabelInjected
+      const store = face.hooks.directory
+      await vi.waitFor(() => { expect(store.getSnapshot().status).toBe('ready') })
+      // Not started yet: no route is named, while the composer's fallback
+      // selection already points at the Host default.
+      expect(store.getSnapshot().used).toBeNull()
+      expect(store.getSnapshot().current).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
+      b.setProjected(sid('child'), {
+        lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+        next: null,
+      })
+      expect(store.getSnapshot().used).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-pro' })
+      const models = b.calls.models
+      // A recorded switch stays pending until its request header lands; only
+      // the route that actually ran is named.
+      b.setProjected(sid('child'), {
+        lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+        next: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+      })
+      expect(store.getSnapshot().used).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-pro' })
+      expect(b.calls).toEqual({ models, select: 0 })
+    } finally {
+      await b.ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps each child header label on its own directory', async () => {
+    const b = await bench()
+    try {
+      b.mint('a')
+      b.mint('b')
+      b.address('a')
+      b.address('b')
+      const first = b.header().inject!(sid('a')) as SubagentModelLabelInjected
+      const second = b.header().inject!(sid('b')) as SubagentModelLabelInjected
+      expect(first.hooks.directory).not.toBe(second.hooks.directory)
+      b.setProjected(sid('a'), { lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-pro' }, next: null })
+      b.setProjected(sid('b'), { lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-flash' }, next: null })
+      expect(first.hooks.directory.getSnapshot().used).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-pro' })
+      expect(second.hooks.directory.getSnapshot().used).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
+    } finally {
+      await b.ctx.fiber.dispose()
+    }
+  })
 })

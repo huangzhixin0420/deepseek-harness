@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for 2026-12-05-subagent-header-model.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/feature/2026-12-05-subagent-header-model.md
+/agent-note-subagent-header-model-label:
+  en: e604061af17d6f50
+  zh: 906e69a9140b4cb9
+/agent-note-subagent-header-model-label/problem:
+  en: 77d875721c1ae57f
+  zh: ec2e49be278e2793
+/agent-note-subagent-header-model-label/decision:
+  en: c61178e17b9d21be
+  zh: 7d6c420fa3648553
+/agent-note-subagent-header-model-label/testing:
+  en: d3c993ac5460d65d
+  zh: d2b74f6f36bd0fa3
+/agent-note-subagent-header-model-label/alternatives-considered:
+  en: a800684815945346
+  zh: 125ead545ea0e585
+/agent-note-subagent-header-model-label/consequences:
+  en: e35c27ce251306d8
+  zh: 420d6919742274a0
