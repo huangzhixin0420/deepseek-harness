@@ -10,7 +10,7 @@ A user entering a subagent session could read its messages, tools, and timing bu
 
 ## Decision
 
-The composer's existing `conversation.input.model` seat now renders a compact read-only label for an addressed subagent session instead of returning nothing: `ModelSelect` passes its directory `state` to `SubagentModelLabel` in the `!available` branch. The main session's interactive control is unchanged, and the label occupies the same composer position beside the send control, so the child and the main session read their model at one place.
+The composer's existing `conversation.input.model` seat now renders a compact read-only label for a continuable addressed subagent session instead of returning nothing: `ModelSelect` passes its directory `state` to `SubagentModelLabel` in the `!available` branch. The main session's interactive control is unchanged, and the label occupies the same composer position beside the send control, so the child and the main session read their model at one place.
 
 The label reads a new `used` field of the directory snapshot. `used` is the durable `modelSelection` projection's `lastUsed`, the route carried by the Session's latest recorded `request/header` — what the Agent loop actually dispatched after preparation, adapter defaults, and any pre-step `agent.model.select()`. It never falls back to the Host default, so a child with no recorded request renders nothing; a selection recorded but not yet used by a request stays unnamed until that request records it. A switch therefore updates the label when its request header lands.
 
@@ -40,6 +40,6 @@ Catalog display names resolve from the directory's last good provider groups; an
 
 ## Consequences
 
-Entering a subagent session names, beside the send control, the model it actually ran, and the label follows a switch once the next request records it. The main session's interactive seat and the session header are untouched, and no model control is added, so an addressed child stays read-only.
+Entering a subagent session names, beside the send control, the model it actually ran, and the label follows a switch once the next request records it. The main session's interactive seat and the session header are untouched, and no model control is added, so an addressed child stays read-only. One-shot and unknown addressed children keep the read-only composer replacement, so no model seat appears there.
 
 The trade-off is visible in the empty and transitional states: a child shows no label before its first request; the label names the latest request's route rather than a pending selection; and the shared directory snapshot gains a derived field whose actual-route semantics differ from `current`'s intended-selection semantics, which later consumers must not conflate.
