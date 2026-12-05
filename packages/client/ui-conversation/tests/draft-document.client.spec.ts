@@ -723,7 +723,7 @@ describe('draft documents in the input shell', () => {
     expect(chips(shell)).toMatchObject([{ ref: file.ref, appearance: 'file' }])
   })
 
-  it('keeps a structured message and its persisted draft until the Host accepts a retry', async () => {
+  it('persists a structured message until acceptance, restoring it untranslated on rejection', async () => {
     const first = Promise.withResolvers<SubmitOutcome>()
     const second = Promise.withResolvers<SubmitOutcome>()
     const provider = triggerProvider(createSnapshotStore<ReadonlyMap<'/' | '@', readonly string[]>>(new Map()))
@@ -737,8 +737,11 @@ describe('draft documents in the input shell', () => {
       shell.setDraft(draft)
       shell.submit()
       await vi.waitFor(() => { expect(sink).toHaveBeenCalledTimes(1) })
-      expect(shell.draftSnapshot).toEqual(draft)
+      // The visible editor clears at send time, but the persisted draft stays
+      // until acceptance so a reload before the Host answers restores it.
+      expect(shell.draftSnapshot).toEqual({ text: '', references: [] })
       expect(write).toHaveBeenLastCalledWith(draft)
+      expect(parseStoredDraft(JSON.parse(JSON.stringify(write.mock.calls.at(-1)?.[0])))).toEqual(draft)
       first.resolve({ kind: 'error', text: 'first rejected' })
       await vi.waitFor(() => { expect(shell.snapshot.phase).toBe('plain') })
       expect(shell.draftSnapshot).toEqual(draft)

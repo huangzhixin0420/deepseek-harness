@@ -170,7 +170,9 @@ describe('ConversationController', () => {
       if (attachment === undefined) throw new Error('draft attachment missing')
       b.shell.addAttachments([attachment.id])
       b.shell.submit()
-      expect(b.shell.snapshot).toMatchObject({ phase: 'sending', attachmentIds: [attachment.id] })
+      // The committed attachment left the rail with the draft; teardown must
+      // still release the preview the in-flight message owns.
+      expect(b.shell.snapshot).toMatchObject({ phase: 'sending', attachmentIds: [] })
       await b.runtime.sessions.disposeScopes()
       expect(b.root.resolveDraftAttachments([attachment.id])).toEqual([])
       expect(revoked).toHaveBeenCalledWith('blob:detached')
@@ -873,6 +875,59 @@ describe('sendSession submission echo', () => {
       b.retire.onRetire?.({ reason: 'failed' })
       expect(b.root.resolveDraftAttachments(attachments.map(attachment => attachment.id))).toHaveLength(2)
       expect(b.revoked).not.toHaveBeenCalled()
+    } finally {
+      b.restore()
+    }
+    await b.runtime.dispose()
+  })
+
+  it('abandons the echo and rejects when the prompt throws before acceptance', async () => {
+    const b = await echoBench()
+    try {
+      const session = b.runtime.sessions.binding('s1')!.session
+      b.prompt.mockRejectedValueOnce(new Error('offline'))
+      await expect(b.root.sendSession(session, '断线', [], 'queue')).rejects.toThrow('offline')
+      expect(b.abandon).toHaveBeenCalledOnce()
+    } finally {
+      b.restore()
+    }
+    await b.runtime.dispose()
+  })
+
+  it('settles success and keeps the echo when a throw follows acceptance', async () => {
+    const b = await echoBench()
+    try {
+      const session = b.runtime.sessions.binding('s1')!.session
+      const receipt = Promise.withResolvers<{ ok: true; value: { accepted: true } }>()
+      b.prompt.mockImplementationOnce(() => receipt.promise)
+      const sending = b.root.sendSession(session, '已受理', [], 'queue')
+      const echo = await b.begun
+      await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
+      echo.onAccept?.()
+      await expect(sending).resolves.toEqual({ kind: 'success' })
+      receipt.reject(new Error('connection closed after acceptance'))
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(b.abandon).not.toHaveBeenCalled()
+    } finally {
+      b.restore()
+    }
+    await b.runtime.dispose()
+  })
+
+  it('treats a rejected receipt after acceptance as success', async () => {
+    const b = await echoBench()
+    try {
+      const session = b.runtime.sessions.binding('s1')!.session
+      const receipt = Promise.withResolvers<{ ok: false; error: RemoteError }>()
+      b.prompt.mockImplementationOnce(() => receipt.promise)
+      const sending = b.root.sendSession(session, '已受理', [], 'queue')
+      const echo = await b.begun
+      await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
+      echo.onAccept?.()
+      await expect(sending).resolves.toEqual({ kind: 'success' })
+      receipt.resolve({ ok: false, error: new RemoteError('session/agent-busy', 'late', { reason: 'busy' }) })
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(b.abandon).not.toHaveBeenCalled()
     } finally {
       b.restore()
     }

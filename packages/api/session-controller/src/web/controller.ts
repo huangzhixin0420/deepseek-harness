@@ -29,7 +29,8 @@ export class WebController {
 
   /**
    * Open a history snapshot and follow uncovered history and assistant notifications.
-   * @param request - Session identity, page budget, assistant output and optional activation (default false).
+   * @param request - Session identity, page budget, assistant output, and whether
+   *   this opening activates the Agent of a cold Session.
    * @param signal - cancellation for opening and streaming.
    * @returns an opening snapshot followed by uncovered queued increments.
    */
@@ -56,9 +57,11 @@ export class WebController {
       assistantListener.setOrdinalCut(ordinal)
     }
     // Increments come from the queue, so the opening ends this lease in every branch;
-    // activation continues on its own retained lease. Promotion starts before the opening
-    // is delivered, so a consumer that stops after the snapshot still gets the activation
-    // it asked for. Web callers request activation through `activate` instead.
+    // activation continues on its own retained lease. An opening that requests activation
+    // hands its own cut to background promotion, so preparation pays no second read and a
+    // prompt arriving later joins that preparation instead of paying a cold resume.
+    // Promotion starts before the opening is delivered, so a consumer that stops after the
+    // snapshot still gets the activation it asked for; a read-only opening starts no Agent.
     if (request.activate === true && !signal.aborted
       && observation.header.origin !== 'subagent' && observation.source !== 'live') {
       this.start(this.retained(observation))
@@ -73,8 +76,9 @@ export class WebController {
    * Start background activation of one addressed cold Session.
    *
    * The activation reads the cut a Follow opening reads and hands it to
-   * promotion, which resolves or resumes the Agent on its own retained lease.
-   * The call returns once promotion runs: the receipt reports admission, never
+   * promotion, which resolves or joins the Agent preparation on its own
+   * retained lease, so a Session already preparing is never resumed twice. The
+   * call returns once promotion runs: the receipt reports admission, never
    * preparation progress. A live Session is already activated and a direct
    * subagent is never activated, so both return the same receipt without
    * starting work.

@@ -383,7 +383,7 @@ export type InputEvent =
     readonly outcome?: SubmitOutcome
     readonly message?: string
   }
-  /** Settlement of the message being sent: the Host accepted it, or refused it or failed. */
+  /** Settlement of the message being sent: the Host accepted it, or refused it or failed and its draft must return. */
   | { readonly type: 'sink-settled'; readonly attempt: SubmitAttempt; readonly ok: boolean; readonly outcome?: SubmitOutcome; readonly message?: string }
   | { readonly type: 'release' }
 
@@ -404,9 +404,15 @@ export type InputEffect =
   | { readonly type: 'notice'; readonly level: 'info' | 'error'; readonly text: string }
   /**
    * Clear the committed draft in the editor and cut undo history. A string
-   * snapshot keeps a pure suffix typed during the Host round-trip (content
+   * snapshot keeps a pure suffix typed during a command round-trip (content
    * appended after the sent snapshot survives; interleaved edits cannot be
-   * separated and clear whole); null clears unconditionally (an accepted
-   * message froze the editor, so nothing was typed after it).
+   * separated and clear whole); null clears unconditionally (an ordinary send
+   * froze the editor, so nothing was typed after it). The shell detaches a
+   * submitted message's attachments in the same transaction.
    */
   | { readonly type: 'commit-draft'; readonly retainSuffixOf: string | null }
+  /**
+   * Put a failed ordinary send back into the composer: the attempt's exact
+   * text, reference chips, quotes, and attachment ids in send order.
+   */
+  | { readonly type: 'restore-draft'; readonly attempt: SubmitAttempt }

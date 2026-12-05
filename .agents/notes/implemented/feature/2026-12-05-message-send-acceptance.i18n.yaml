@@ -1,0 +1,34 @@
+# Bilingual-pair consistency record for 2026-12-05-message-send-acceptance.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/feature/2026-12-05-message-send-acceptance.md
+/agent-note-immediate-submission-echoes-and-explicit-activation-for-message-sending:
+  en: 5d51120b61f36faa
+  zh: c59f77c8fee89c5b
+/agent-note-immediate-submission-echoes-and-explicit-activation-for-message-sending/problem:
+  en: 4b6c152a86f44ace
+  zh: 46671335252441df
+/agent-note-immediate-submission-echoes-and-explicit-activation-for-message-sending/decision:
+  en: a15c7c13f167e5ac
+  zh: 63bcc2ef60c2f344
+/agent-note-immediate-submission-echoes-and-explicit-activation-for-message-sending/decision/publish-the-echo-at-the-send-gesture:
+  en: 575037c65f0125d6
+  zh: eda69652b315eba4
+/agent-note-immediate-submission-echoes-and-explicit-activation-for-message-sending/decision/treat-durable-admission-as-the-strongest-acceptance-proof:
+  en: 51dc51854f240bcb
+  zh: 0012ae98205d5f39
+/agent-note-immediate-submission-echoes-and-explicit-activation-for-message-sending/decision/keep-the-committed-draft-persisted-until-acceptance:
+  en: d3df1e344b709b7e
+  zh: ae5b19daa992971f
+/agent-note-immediate-submission-echoes-and-explicit-activation-for-message-sending/decision/share-one-agent-preparation-per-cold-session:
+  en: ef333950f4df349c
+  zh: b9c988df2783e499
+/agent-note-immediate-submission-echoes-and-explicit-activation-for-message-sending/testing:
+  en: 729da217c98f0121
+  zh: 4cfacb5a9bf7caa9
+/agent-note-immediate-submission-echoes-and-explicit-activation-for-message-sending/alternatives-considered:
+  en: f26ed70a4c71673d
+  zh: 566507b7e851d4e4
+/agent-note-immediate-submission-echoes-and-explicit-activation-for-message-sending/consequences:
+  en: 90a373439a8d7bc4
+  zh: 160285d89b6da313

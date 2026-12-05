@@ -161,6 +161,15 @@ export class ApiSessionAgentController {
     return this.resolve(observation.header.id, observation)
   }
 
+  /**
+   * Whether one ordinary Session is live or already being prepared.
+   * @param sessionId - ordinary Session identity.
+   * @returns whether a caller joins that work instead of paying a cold resume of its own.
+   */
+  isAgentLiveOrPreparing(sessionId: SessionId): boolean {
+    return this.ctx.agents.get(sessionId) !== undefined || this.resumes.has(sessionId)
+  }
+
   private async resolve(
     sessionId: SessionId,
     observation?: SessionObservation,

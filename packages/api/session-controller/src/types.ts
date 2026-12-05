@@ -513,8 +513,8 @@ export interface SessionFollowRequest extends Pick<SessionPageRequest, 'maxMessa
   readonly address: SessionAddress
   /**
    * Start background activation before the opening snapshot; omission leaves
-   * the read passive. The Web Client omits it and requests activation through
-   * `session/activate` after it applied that snapshot.
+   * the read passive and starts no Agent. The Web Client omits it and requests
+   * activation through `session/activate` after it applied that snapshot.
    */
   readonly activate?: boolean
   /** Include process-local assistant presentation frames for the Web client. */

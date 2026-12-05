@@ -82,9 +82,9 @@ async function submitAccepted(
 }
 
 describe('beginSubmission', () => {
-  it('publishes the echo and the engaging edge only once the Host accepts the prompt', async ({ mock, start }) => {
+  it('publishes the echo and enters engaging at registration, before the Host accepts the prompt', async ({ mock, start }) => {
     const session = await sessionBench(mock, start, SID)
-    expect(session.getSnapshot()).toMatchObject({ pendingSubmissions: [], promptAttempted: false })
+    expect(session.getSnapshot()).toMatchObject({ pendingSubmissions: [], blank: true, promptAttempted: false })
     const onAccept = vi.fn()
     const handle = session.beginSubmission({
       mode: 'queue',
@@ -94,13 +94,23 @@ describe('beginSubmission', () => {
       }],
       onAccept,
     })
-    expect(session.getSnapshot()).toMatchObject({ pendingSubmissions: [], promptAttempted: false })
+    // The sender committed its draft, so the echo and the engaging display land
+    // synchronously, before any prompt call or paint.
+    expect(session.getSnapshot()).toMatchObject({ blank: false, promptAttempted: true })
+    expect(session.getSnapshot().pendingSubmissions).toMatchObject([{
+      requestId: handle.requestId,
+      placement: 'transcript',
+      text: '你好',
+      attachments: [{
+        type: 'image', value: { previewUrl: 'blob:p1', name: 'a.png', width: 4, height: 3 },
+      }],
+    }])
     expect(mock.log.requests()).toEqual([])
     const receipt = Promise.withResolvers<{ ok: true; value: { accepted: true } }>()
     mock.remote.session.prompt.mockImplementationOnce(() => receipt.promise)
     const inFlight = session.prompt([{ type: 'text', text: '你好' }], 'queue', undefined, handle.requestId)
     await Promise.resolve()
-    expect(session.getSnapshot()).toMatchObject({ pendingSubmissions: [], promptAttempted: false })
+    expect(session.getSnapshot().pendingSubmissions).toHaveLength(1)
     expect(onAccept).not.toHaveBeenCalled()
     receipt.resolve({ ok: true, value: { accepted: true } })
     expect((await inFlight).ok).toBe(true)
@@ -110,10 +120,107 @@ describe('beginSubmission', () => {
       requestId: handle.requestId,
       placement: 'transcript',
       text: '你好',
-      attachments: [{
-        type: 'image', value: { previewUrl: 'blob:p1', name: 'a.png', width: 4, height: 3 },
-      }],
     }])
+  }, COLD_BOOT_TIMEOUT_MS)
+
+  it('restores the blank display when a prompt fails before acceptance', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    mock.remote.session.prompt.mockResolvedValue(err(new RemoteError('session/agent-busy', '忙', { reason: 'busy' })))
+    const handle = session.beginSubmission({ mode: 'queue', text: '失败的', attachments: [] })
+    expect(session.getSnapshot()).toMatchObject({ blank: false, promptAttempted: true })
+    const result = await session.prompt([{ type: 'text', text: '失败的' }], 'queue', undefined, handle.requestId)
+    expect(result.ok).toBe(false)
+    // The empty first prompt stays eligible for workspace reuse.
+    expect(session.getSnapshot()).toMatchObject({
+      pendingSubmissions: [], blank: true, promptAttempted: false,
+      promptError: { op: 'send', error: { code: 'session/agent-busy' } },
+    })
+  }, COLD_BOOT_TIMEOUT_MS)
+
+  it('treats a durable admission observed before the receipt as acceptance when the receipt later rejects', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    await session.open()
+    const frames: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frames.push(callback); return frames.length })
+    const onAccept = vi.fn()
+    const onRetire = vi.fn()
+    const handle = session.beginSubmission({
+      mode: 'queue', text: '已入档', attachments: [], onAccept, onRetire,
+    })
+    const receipt = Promise.withResolvers<{ ok: false; error: RemoteError }>()
+    mock.remote.session.prompt.mockImplementationOnce(() => receipt.promise)
+    const inFlight = session.prompt([{ type: 'text', text: '已入档' }], 'queue', undefined, handle.requestId)
+    await pushEvent(mock, promptEvent(SessionSeq(0), handle.requestId))
+    // Durable admission is acceptance; the echo then retires on its frame.
+    expect(onAccept).toHaveBeenCalledOnce()
+    for (const callback of frames.splice(0)) callback(0)
+    expect(session.getSnapshot().pendingSubmissions).toEqual([])
+    expect(onRetire).toHaveBeenCalledExactlyOnceWith({ reason: 'observed', attachments: [] })
+    receipt.resolve({ ok: false, error: new RemoteError('session/agent-busy', '晚到的失败', { reason: 'busy' }) })
+    expect((await inFlight).ok).toBe(true)
+    expect(session.getSnapshot()).toMatchObject({
+      pendingSubmissions: [], blank: false, promptAttempted: true, promptError: null,
+    })
+  }, COLD_BOOT_TIMEOUT_MS)
+
+  it('treats a durable admission observed before the receipt as acceptance when the receipt later throws', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    await session.open()
+    const frames: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frames.push(callback); return frames.length })
+    const handle = session.beginSubmission({ mode: 'queue', text: '已入档', attachments: [] })
+    const receipt = Promise.withResolvers<{ ok: true; value: { accepted: true } }>()
+    mock.remote.session.prompt.mockImplementationOnce(() => receipt.promise)
+    const inFlight = session.prompt([{ type: 'text', text: '已入档' }], 'queue', undefined, handle.requestId)
+    await pushEvent(mock, promptEvent(SessionSeq(0), handle.requestId))
+    for (const callback of frames.splice(0)) callback(0)
+    receipt.reject(new Error('connection closed after admission'))
+    expect((await inFlight).ok).toBe(true)
+    expect(session.getSnapshot()).toMatchObject({ pendingSubmissions: [], blank: false, promptError: null })
+  }, COLD_BOOT_TIMEOUT_MS)
+
+  it('accepts a prompt whose echo retired before the prompt call began', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    await session.open()
+    const handle = session.beginSubmission({ mode: 'queue', text: '先入档', attachments: [] })
+    await pushEvent(mock, promptEvent(SessionSeq(0), handle.requestId))
+    await settleFrames()
+    expect(session.getSnapshot().pendingSubmissions).toEqual([])
+    mock.remote.session.prompt.mockResolvedValue(err(new RemoteError('session/agent-busy', '晚到的失败', { reason: 'busy' })))
+    // The send pipeline can yield a paint between registration and prompt();
+    // an admission in that window still makes the failing receipt success.
+    expect((await session.prompt([{ type: 'text', text: '先入档' }], 'queue', undefined, handle.requestId)).ok).toBe(true)
+    expect(session.getSnapshot()).toMatchObject({ blank: false, promptError: null })
+  }, COLD_BOOT_TIMEOUT_MS)
+
+  it('does not re-blank the Session when one of several pending echoes fails', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    const first = session.beginSubmission({ mode: 'queue', text: 'A', attachments: [] })
+    const second = session.beginSubmission({ mode: 'queue', text: 'B', attachments: [] })
+    expect(session.getSnapshot()).toMatchObject({ blank: false, promptAttempted: true })
+    first.abandon()
+    expect(session.getSnapshot()).toMatchObject({
+      pendingSubmissions: [{ requestId: second.requestId }], blank: false, promptAttempted: true,
+    })
+    second.abandon()
+    expect(session.getSnapshot()).toMatchObject({ pendingSubmissions: [], blank: true, promptAttempted: false })
+  }, COLD_BOOT_TIMEOUT_MS)
+
+  it('retains the published echo when an acceptance proof preceded a failing receipt', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    await session.open()
+    session.projections.apply('inbox', { 'next-turn': [], 'next-step': [] }, -1)
+    const receipt = Promise.withResolvers<{ ok: false; error: RemoteError }>()
+    mock.remote.session.prompt.mockImplementationOnce(() => receipt.promise)
+    const handle = session.beginSubmission({ mode: 'queue', text: '先受理', attachments: [] })
+    const inFlight = session.prompt([{ type: 'text', text: '先受理' }], 'queue', undefined, handle.requestId)
+    session.projections.apply('inbox', { 'next-turn': [queuedItem(handle.requestId)], 'next-step': [] }, SessionSeq(0))
+    await Promise.resolve()
+    receipt.resolve({ ok: false, error: new RemoteError('session/agent-busy', '晚到的失败', { reason: 'busy' }) })
+    // The Host already holds the message; the receipt failure is not a failed send.
+    expect((await inFlight).ok).toBe(true)
+    expect(session.getSnapshot().pendingSubmissions.map(echo => echo.requestId)).toEqual([handle.requestId])
+    expect(session.getSnapshot().promptError).toBeNull()
   }, COLD_BOOT_TIMEOUT_MS)
 
   for (const { mode, running, target, placement } of [
@@ -137,7 +244,11 @@ describe('beginSubmission', () => {
         // Projection faces notify in a microtask.
         session.projections.apply('inbox', { ...empty, [target]: [queuedItem('another-request' as SessionRequestId)] }, -1)
         await Promise.resolve()
-        expect(session.getSnapshot()).toMatchObject({ pendingSubmissions: [], blank: !running, promptAttempted: false })
+        expect(session.getSnapshot()).toMatchObject({
+          pendingSubmissions: [{ requestId: handle.requestId, placement, text: '先进收件箱' }],
+          blank: false,
+          promptAttempted: true,
+        })
         expect(onAccept).not.toHaveBeenCalled()
         const message = queuedItem(handle.requestId)
         if (path === 'projection') {
@@ -166,13 +277,14 @@ describe('beginSubmission', () => {
     }
   }
 
-  it('never publishes an echo whose message was observed before the Host receipt', async ({ mock, start }) => {
+  it('publishes the echo at registration and retires it when its message is observed before the Host receipt', async ({ mock, start }) => {
     const session = await sessionBench(mock, start, SID)
     await session.open()
     const retirements: PendingSubmissionRetirement[] = []
     const handle = session.beginSubmission({
       mode: 'queue', text: '先到', attachments: [], onRetire: retirement => retirements.push(retirement),
     })
+    expect(session.getSnapshot().pendingSubmissions.map(echo => echo.requestId)).toEqual([handle.requestId])
     const receipt = Promise.withResolvers<{ ok: true; value: { accepted: true } }>()
     mock.remote.session.prompt.mockImplementationOnce(() => receipt.promise)
     const inFlight = session.prompt([{ type: 'text', text: '先到' }], 'queue', undefined, handle.requestId)
@@ -211,7 +323,7 @@ describe('beginSubmission', () => {
     ])
   })
 
-  it('abandon retires the echo as failed exactly once', async ({ mock, start }) => {
+  it('abandon retires the echo as failed exactly once and restores the blank display', async ({ mock, start }) => {
     const session = await sessionBench(mock, start, SID)
     const retirements: PendingSubmissionRetirement[] = []
     const handle = session.beginSubmission({
@@ -220,9 +332,10 @@ describe('beginSubmission', () => {
       attachments: [],
       onRetire: retirement => retirements.push(retirement),
     })
+    expect(session.getSnapshot()).toMatchObject({ blank: false, promptAttempted: true })
     handle.abandon()
     handle.abandon()
-    expect(session.getSnapshot().pendingSubmissions).toEqual([])
+    expect(session.getSnapshot()).toMatchObject({ pendingSubmissions: [], blank: true, promptAttempted: false })
     expect(retirements).toEqual([{ reason: 'failed' }])
   })
 })

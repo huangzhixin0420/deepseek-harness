@@ -172,6 +172,14 @@ export class SessionInputShell implements SessionInput {
   private lastPublishedDraft: DraftSnapshot | undefined
   private draftSnapshotCache: { revision: number; value: DraftSnapshot } | undefined
   private attachmentIds: readonly DraftAttachmentId[] = []
+  /** Attachment ids a message in flight already took from the rail; failure restores them. */
+  private sendingAttachmentIds: readonly DraftAttachmentId[] = []
+  /**
+   * Draft committed by a message in flight. It stays the persisted draft until
+   * the Host accepts the message, so a reload before acceptance restores it;
+   * acceptance clears it with the visible editor, failure restores both.
+   */
+  private submittedDraft: DraftSnapshot | undefined
   private disposed = false
   /** Conversation store writer for the current semantic document. */
   private persistDraft: ((draft: DraftSnapshot) => void) | undefined
@@ -299,9 +307,13 @@ export class SessionInputShell implements SessionInput {
     return value
   }
 
-  /** Persist the latest document without changing the editor or binding a writer. */
+  /** Persist the latest document — or the in-flight committed draft — without changing the editor. */
   persistCurrentDraft(): void {
-    this.persistDraft?.(this.draftSnapshot)
+    const writer = this.persistDraft
+    if (writer === undefined) return
+    const draft = this.submittedDraft ?? this.draftSnapshot
+    this.lastPublishedDraft = draft
+    writer(draft)
   }
 
   /**
@@ -607,7 +619,9 @@ export class SessionInputShell implements SessionInput {
    */
   dispose(): readonly DraftAttachmentId[] {
     if (this.disposed) return []
-    const retained = [...this.attachmentIds]
+    // A message still admitting its prompt owns its attachments; the disposed
+    // shell cannot restore the draft, so hand them to the scope disposer.
+    const retained = [...this.attachmentIds, ...this.sendingAttachmentIds]
     this.disposed = true
     this.cancelCommandRestore()
     this.dispatchRun(({ type: 'release' }))
@@ -698,6 +712,10 @@ export class SessionInputShell implements SessionInput {
         this.commitDraft(fx.retainSuffixOf)
         return
       }
+      case 'restore-draft': {
+        this.restoreSubmittedAttempt(fx.attempt)
+        return
+      }
     }
   }
 
@@ -731,6 +749,15 @@ export class SessionInputShell implements SessionInput {
   ): void {
     this.notifySubmission(attempt.submission)
     const { occurrences, quotes, attachmentIds } = attempt
+    // The committed draft leaves the composer with its attachments; the
+    // persisted draft keeps it until acceptance, and a failed settlement
+    // restores both onto the composer and rail from the attempt.
+    this.submittedDraft = snapshotDraft(draft, occurrences, undefined, quotes)
+    this.sendingAttachmentIds = attachmentIds
+    if (attachmentIds.length > 0) {
+      const sent = new Set(attachmentIds)
+      this.attachmentIds = this.attachmentIds.filter(id => !sent.has(id))
+    }
     const inputTriggers = this.deps.inputTriggers?.()
     const prompt = serializeDraftPrompt(snapshotDraft(draft, occurrences, undefined, quotes), async (source, ref) => {
       if (inputTriggers === undefined) throw new Error(`no serializer for reference source "${source}"`)
@@ -754,10 +781,10 @@ export class SessionInputShell implements SessionInput {
   }
 
   /**
-   * Settle the message being sent. Once the Host accepts it, its attachments
-   * leave the draft before the editor clears; ConversationController releases
-   * them when the message's echo retires. Any other outcome keeps the draft
-   * and its attachments for correction.
+   * Settle the message being sent. The committed draft and its attachments
+   * already left the composer at send time; ConversationController releases the
+   * attachments when the message's echo retires, and any other outcome
+   * restores draft and attachments from the attempt for correction.
    */
   private settleSink(
     attempt: SubmitAttempt,
@@ -777,14 +804,27 @@ export class SessionInputShell implements SessionInput {
 
   private applySinkOutcome(attempt: SubmitAttempt, outcome: SubmitOutcome): void {
     const accepted = outcome.kind === 'success'
-    if (accepted && attempt.attachmentIds.length > 0) {
-      const sent = new Set(attempt.attachmentIds)
-      this.attachmentIds = this.attachmentIds.filter(id => !sent.has(id))
-    }
+    if (this.sendingAttachmentIds === attempt.attachmentIds) this.sendingAttachmentIds = []
+    // Acceptance retires the persisted copy together with the visible draft.
+    if (accepted) this.submittedDraft = undefined
     this.dispatchRun(({ type: 'sink-settled', attempt, ok: accepted, outcome }))
   }
 
-  /** Settle a send that ended without a Host outcome; the draft stays for correction. */
+  /**
+   * Execute the restore-draft effect: re-seat the failed message's exact text,
+   * chips, quotes, and ordered attachment ids, then cut history so the
+   * restoration is the composer's baseline rather than an undo step.
+   * @param attempt - the failed submission's frozen snapshot.
+   */
+  private restoreSubmittedAttempt(attempt: SubmitAttempt): void {
+    this.sendingAttachmentIds = []
+    this.submittedDraft = undefined
+    this.setDraft(snapshotDraft(attempt.draftSnapshot, attempt.occurrences, undefined, attempt.quotes))
+    this.attachmentIds = [...attempt.attachmentIds]
+    this.draftEditor.clearHistory()
+  }
+
+  /** Settle a send that ended without a Host outcome; the machine restores the committed draft. */
   private failSink(attempt: SubmitAttempt, error: unknown): void {
     if (this.dead(attempt)) return
     this.dispatchRun(({ type: 'sink-settled', attempt, ok: false, message: errorText(error) }))
@@ -874,7 +914,7 @@ export class SessionInputShell implements SessionInput {
   private publish(): void {
     const next = this.compose()
     this.state.set(next)
-    const draft = this.draftSnapshot
+    const draft = this.submittedDraft ?? this.draftSnapshot
     if (draft !== this.lastPublishedDraft) {
       this.lastPublishedDraft = draft
       this.persistDraft?.(draft)

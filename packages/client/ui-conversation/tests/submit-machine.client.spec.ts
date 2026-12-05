@@ -1,9 +1,10 @@
 /**
  * SubmitMachine behavior: enter routing, adjudication outcomes, the claimed
- * lifecycle that follows the leading command chip, settlement (commit-draft
- * and claim re-entry decisions), anti-backwash, and per-session isolation.
- * Text-edit semantics live in the editor (lexical-editor-core spec) — the
- * machine only observes the document through event payloads.
+ * lifecycle that follows the leading command chip, settlement (immediate
+ * commit, failure restoration, and claim re-entry decisions), anti-backwash,
+ * and per-session isolation. Text-edit semantics live in the editor
+ * (lexical-editor-core spec) — the machine only observes the document through
+ * event payloads.
  */
 import { describe, expect, it } from 'vitest'
 import type { CommandClaim } from '../src/client/contract/input.ts'
@@ -60,38 +61,44 @@ describe('submit-machine: plain × enter', () => {
     expect(m.state.phase).toBe('plain')
   })
 
-  it('non-command text is sent with the draft and mode and stays until the Host accepts it', () => {
+  it('non-command text commits the draft at once and sends it with the mode', () => {
     const m = new SubmitMachine()
     const attachmentIds = [attachmentId('image-1')]
     const fx = m.dispatch({ type: 'enter', mode: 'queue', draft: 'hello', occurrences: [], quotes: [], attachmentIds })
-    expect(fx).toHaveLength(1)
-    const sink = effectAt(fx, 0, 'default-sink')
+    expect(fx).toHaveLength(2)
+    expect(effectAt(fx, 0, 'commit-draft').retainSuffixOf).toBeNull()
+    const sink = effectAt(fx, 1, 'default-sink')
     expect(sink.draft).toBe('hello')
     expect(sink.mode).toBe('queue')
     expect(sink.attempt).toMatchObject({ draftSnapshot: 'hello', attachmentIds })
     expect(m.state.phase).toBe('sending')
     expect(m.dispatch({ type: 'enter', mode: 'queue', draft: 'again', occurrences: [], quotes: [], attachmentIds: [] })).toEqual([])
 
+    // Accepting changes no editor content: the draft cleared when the send began.
     const accepted = m.dispatch({ type: 'sink-settled', attempt: sink.attempt, ok: true, outcome: { kind: 'success' } })
-    expect(effectAt(accepted, 0, 'commit-draft').retainSuffixOf).toBeNull()
+    expect(accepted).toEqual([])
     expect(m.state.phase).toBe('plain')
   })
 
-  it('returns a refused or failed message to editing unchanged with its notice', () => {
+  it('restores a refused or failed message from its attempt with the notice', () => {
     const m = new SubmitMachine()
-    const refused = effectAt(m.dispatch({ type: 'enter', mode: 'queue', draft: 'kept', occurrences: [], quotes: [], attachmentIds: [] }), 0, 'default-sink')
-    expect(m.dispatch({ type: 'sink-settled', attempt: refused.attempt, ok: false, outcome: { kind: 'error' } })).toEqual([])
+    const refused = effectAt(m.dispatch({ type: 'enter', mode: 'queue', draft: 'kept', occurrences: [], quotes: [], attachmentIds: [] }), 1, 'default-sink')
+    expect(m.dispatch({ type: 'sink-settled', attempt: refused.attempt, ok: false, outcome: { kind: 'error' } }))
+      .toEqual([{ type: 'restore-draft', attempt: refused.attempt }])
     expect(m.state.phase).toBe('plain')
 
-    const failed = effectAt(m.dispatch({ type: 'enter', mode: 'queue', draft: 'kept', occurrences: [], quotes: [], attachmentIds: [] }), 0, 'default-sink')
+    const failed = effectAt(m.dispatch({ type: 'enter', mode: 'queue', draft: 'kept', occurrences: [], quotes: [], attachmentIds: [] }), 1, 'default-sink')
     expect(m.dispatch({ type: 'sink-settled', attempt: failed.attempt, ok: false, message: 'offline' }))
-      .toEqual([{ type: 'notice', level: 'error', text: 'offline' }])
+      .toEqual([
+        { type: 'restore-draft', attempt: failed.attempt },
+        { type: 'notice', level: 'error', text: 'offline' },
+      ])
     expect(m.state.phase).toBe('plain')
 
-    const informed = effectAt(m.dispatch({ type: 'enter', mode: 'queue', draft: 'sent', occurrences: [], quotes: [], attachmentIds: [] }), 0, 'default-sink')
+    const informed = effectAt(m.dispatch({ type: 'enter', mode: 'queue', draft: 'sent', occurrences: [], quotes: [], attachmentIds: [] }), 1, 'default-sink')
     expect(m.dispatch({
       type: 'sink-settled', attempt: informed.attempt, ok: true, outcome: { kind: 'success', text: 'queued' },
-    })).toEqual([{ type: 'commit-draft', retainSuffixOf: null }, { type: 'notice', level: 'info', text: 'queued' }])
+    })).toEqual([{ type: 'notice', level: 'info', text: 'queued' }])
     expect(m.dispatch({ type: 'sink-settled', attempt: informed.attempt, ok: true })).toEqual([])
   })
 
@@ -99,14 +106,14 @@ describe('submit-machine: plain × enter', () => {
     const m = new SubmitMachine()
     const attachmentIds = [attachmentId('image-only')]
     const fx = m.dispatch({ type: 'enter', mode: 'queue', draft: '  ', occurrences: [], quotes: [], attachmentIds })
-    expect(effectAt(fx, 0, 'default-sink').attempt.attachmentIds).toEqual(attachmentIds)
+    expect(effectAt(fx, 1, 'default-sink').attempt.attachmentIds).toEqual(attachmentIds)
     expect(m.state.phase).toBe('sending')
   })
 
   it('retains an explicit steer mode on the default sink effect', () => {
     const m = new SubmitMachine()
     const fx = m.dispatch({ type: 'enter', mode: 'steer', draft: 'go', occurrences: [], quotes: [], attachmentIds: [] })
-    expect(effectAt(fx, 0, 'default-sink').mode).toBe('steer')
+    expect(effectAt(fx, 1, 'default-sink').mode).toBe('steer')
   })
 
   it('leading "/" enters adjudicating with a minted attempt carrying the draft snapshot', () => {
@@ -128,7 +135,7 @@ describe('submit-machine: plain × enter', () => {
   it('a non-whitespace prefix before "/" is not leading — default sink', () => {
     const m = new SubmitMachine()
     const fx = m.dispatch({ type: 'enter', mode: 'queue', draft: 'see /goal', occurrences: [], quotes: [], attachmentIds: [] })
-    expect(effectAt(fx, 0, 'default-sink').draft).toBe('see /goal')
+    expect(effectAt(fx, 1, 'default-sink').draft).toBe('see /goal')
   })
 })
 
@@ -159,8 +166,9 @@ describe('submit-machine: adjudication outcomes', () => {
     const m = new SubmitMachine()
     const attempt = enterAdjudicating(m, '/unknown thing', 'steer')
     const fx = m.dispatch({ type: 'adjudicated', attempt, outcome: undefined })
-    const sink = effectAt(fx, 0, 'default-sink')
-    expect(fx).toHaveLength(1)
+    const sink = effectAt(fx, 1, 'default-sink')
+    expect(fx).toHaveLength(2)
+    expect(effectAt(fx, 0, 'commit-draft').retainSuffixOf).toBeNull()
     expect(sink.draft).toBe('/unknown thing')
     expect(sink.mode).toBe('steer')
     expect(sink.attempt).toBe(attempt)
@@ -371,7 +379,7 @@ describe('submit-machine: submitting transaction', () => {
 
   it('drops a settlement for a message the composer released', () => {
     const m = new SubmitMachine()
-    const sink = effectAt(m.dispatch({ type: 'enter', mode: 'queue', draft: 'gone', occurrences: [], quotes: [], attachmentIds: [] }), 0, 'default-sink')
+    const sink = effectAt(m.dispatch({ type: 'enter', mode: 'queue', draft: 'gone', occurrences: [], quotes: [], attachmentIds: [] }), 1, 'default-sink')
     m.dispatch({ type: 'release' })
     expect(sink.attempt.signal.aborted).toBe(true)
     expect(m.dispatch({ type: 'sink-settled', attempt: sink.attempt, ok: true })).toEqual([])
@@ -385,7 +393,7 @@ describe('submit-machine: per-session isolation', () => {
     const b = new SubmitMachine()
     const { attempt } = enterSubmitting(a, 'goal', 'x')
     const fx = b.dispatch({ type: 'enter', mode: 'queue', draft: 'hello', occurrences: [], quotes: [], attachmentIds: [] })
-    expect(effectAt(fx, 0, 'default-sink').draft).toBe('hello')
+    expect(effectAt(fx, 1, 'default-sink').draft).toBe('hello')
     a.dispatch({ type: 'submit-settled', attempt, ok: true, command: undefined })
     expect(a.state.phase).toBe('plain')
     expect(b.state.phase).toBe('sending')

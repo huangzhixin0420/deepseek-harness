@@ -4,9 +4,9 @@
  * SessionInput shell owns editor state and executes the returned effects.
  *
  * Claimed commands and ordinary messages occupy the one frozen in-flight
- * slot. A message stays in the read-only editor until the Host accepts it;
- * only then does the editor clear, and a refusal or failure returns it to
- * editing unchanged.
+ * slot. Entering an ordinary message commits its draft, so the editor clears
+ * immediately and the sent content lives only in the Session echo; a refusal
+ * or failure restores the captured draft, chips, quotes, and attachments.
  */
 import type { InputSubmitMode, MessageSubmission } from '../contract/composer-submission.ts'
 import type { DraftQuote, Occurrence } from '../contract/draft-editor.ts'
@@ -128,11 +128,18 @@ export class SubmitMachine {
     return attempt
   }
 
-  /** Send the frozen message; the editor stays read-only until the Host accepts it. */
+  /**
+   * Commit and send the frozen message: the composer clears at once (the
+   * editor stays read-only while the attempt is in flight) and a failed sink
+   * settlement restores the captured draft.
+   */
   private send(attempt: SubmitAttempt): readonly InputEffect[] {
     this.claim = undefined
     this.phase = 'sending'
-    return [{ type: 'default-sink', attempt, draft: attempt.draftSnapshot, mode: attempt.mode }]
+    return [
+      { type: 'commit-draft', retainSuffixOf: null },
+      { type: 'default-sink', attempt, draft: attempt.draftSnapshot, mode: attempt.mode },
+    ]
   }
 
   private onEnter(ev: Extract<InputEvent, { type: 'enter' }>): readonly InputEffect[] {
@@ -202,13 +209,13 @@ export class SubmitMachine {
     return text === undefined ? [] : [{ type: 'notice', level: 'error', text }]
   }
 
-  /** An accepted message clears the editor; a refused or failed one returns to editing unchanged. */
+  /** The draft cleared at send time; only a refused or failed message restores it. */
   private onSinkSettled(ev: Extract<InputEvent, { type: 'sink-settled' }>): readonly InputEffect[] {
     const flight = this.inflight
     if (this.phase !== 'sending' || flight === undefined || flight.attempt.seq !== ev.attempt.seq) return []
     this.inflight = undefined
     this.phase = 'plain'
-    const effects: InputEffect[] = ev.ok ? [{ type: 'commit-draft', retainSuffixOf: null }] : []
+    const effects: InputEffect[] = ev.ok ? [] : [{ type: 'restore-draft', attempt: ev.attempt }]
     const text = ev.message ?? ev.outcome?.text
     if (text !== undefined) {
       effects.push({ type: 'notice', level: ev.ok && ev.outcome?.kind !== 'error' ? 'info' : 'error', text })

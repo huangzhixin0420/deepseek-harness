@@ -38,7 +38,8 @@ export interface BeginSubmissionInput {
   readonly attachments: readonly PendingSubmissionAttachment[]
   /**
    * Called once when the Host accepted the prompt, in the same update that
-   * publishes the echo, whether the receipt or an Inbox row showed it first.
+   * makes the echo's engagement permanent, whether the receipt or an Inbox
+   * row showed it first.
    */
   readonly onAccept?: () => void
   /** Settlement callback fired exactly once when the echo retires. */
@@ -72,23 +73,26 @@ export interface ISession {
   readonly projections: ProjectionsFace
   /**
    * Register one local submission echo before the caller serializes and sends
-   * the prompt. The echo reconciles against Host events from then on, and
-   * enters `snapshot.pendingSubmissions` once the Host accepted the prompt:
-   * when {@link prompt} reports the receipt or an Inbox row carrying the
-   * request id arrives, whichever comes first. The Chat echoes persist until
-   * durable admission; transcript identities also wait for the Inbox claim
-   * watermark so stale queue rows stay suppressed. Queued echoes retire on
-   * queue acceptance. Identified failures retire submissions that have not
-   * already reached durable admission.
+   * the prompt. The echo enters `snapshot.pendingSubmissions` at registration
+   * and reconciles against Host events from then on; registration also leaves
+   * the blank display, because the sender has already committed the draft it
+   * displays. A prompt that fails before acceptance retires its echo and
+   * restores that display. Echoes persist until durable admission; transcript
+   * identities also wait for the Inbox claim watermark so stale queue rows
+   * stay suppressed. Queued echoes retire on queue acceptance. Identified
+   * failures retire submissions that have not already reached durable
+   * admission.
    * @param input - echo content and the optional settlement callback.
    * @returns the minted identity for {@link prompt} plus the pre-prompt abandon path.
    */
   beginSubmission(input: BeginSubmissionInput): SubmissionHandle
   /**
    * Send a prompt into the session. The Host can hold the prompt at its
-   * admission stage, so the call can stay open; acceptance publishes the
-   * prompt's echo and moves a blank Session to engaging, before the call
-   * returns when an Inbox row carrying the request id arrives first.
+   * admission stage, so the call can stay open; its echo is already published
+   * by {@link beginSubmission}, and acceptance makes that engagement permanent
+   * before the call returns when an Inbox row carrying the request id arrives
+   * first. A rejection, throw, or abort before acceptance retires the echo and
+   * restores the blank display.
    * @param content - text plus browser-owned temporary image uploads.
    * @param mode - 'queue' appends a turn; 'steer' interrupts the running one.
    * @param signal - optional caller cancellation for the complete admission round-trip.

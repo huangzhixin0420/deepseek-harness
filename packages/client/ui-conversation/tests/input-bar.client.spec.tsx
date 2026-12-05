@@ -437,9 +437,16 @@ describe('composer focus handoff', () => {
     sink.mockImplementationOnce(() => new Promise<SubmitOutcome>((resolve) => { settle = resolve }))
     fireEvent.keyDown(textarea, { key: 'Enter' })
     expect(textarea.getAttribute('contenteditable')).toBe('false')
-    // A browser moves the keyboard to the body once the focused box stops being editable; jsdom does not.
-    act(() => { textarea.blur() })
-    expect(document.activeElement).toBe(document.body)
+    const card = view.container.querySelector('[data-composer-card]')
+    if (mobile) {
+      // Committing the draft dismisses the mobile keyboard into the card at
+      // once, instead of waiting for the Host to accept the message.
+      expect(document.activeElement).toBe(card)
+    } else {
+      // A browser moves the keyboard to the body once the focused box stops being editable; jsdom does not.
+      act(() => { textarea.blur() })
+      expect(document.activeElement).toBe(document.body)
+    }
 
     await act(async () => { settle(outcome) })
 
@@ -765,8 +772,9 @@ describe('image draft rail', () => {
     sink.mockImplementationOnce(() => new Promise<SubmitOutcome>((resolve) => { settle = resolve }))
     fireEvent.keyDown(textarea, { key: 'Enter' })
     expect(sink).toHaveBeenCalledWith('', ['draft-1'], 'queue', expect.any(AbortSignal), expect.any(Function))
-    // The rail keeps the sent image, and Send shows progress, until the Host accepts the message.
-    expect(attachmentOwner(result.slotCalls).attachments).toEqual([attachments[0]])
+    // The committed draft left the rail with the message, so only the echo
+    // carries the image; Send shows progress until the Host accepts it.
+    expect(attachmentOwner(result.slotCalls).attachments).toEqual([])
     const sending = view.getByRole('button', { name: '正在发送消息' }) as HTMLButtonElement
     expect(sending.disabled).toBe(true)
     expect(sending.getAttribute('aria-busy')).toBe('true')
@@ -776,7 +784,7 @@ describe('image draft rail', () => {
     expect(view.getByRole('button', { name: '发送消息' }).getAttribute('aria-busy')).toBe('false')
   })
 
-  it('keeps an image-only draft in the rail when its admission fails', async () => {
+  it('returns an image-only draft to the rail when its admission fails', async () => {
     const file = new File([Uint8Array.of(1)], 'pixel.png', { type: 'image/png' })
     const attachments = [
       { kind: 'image' as const, id: 'draft-1' as DraftAttachmentId, file, previewUrl: 'blob:draft-1' },
@@ -786,7 +794,7 @@ describe('image draft rail', () => {
     let fail!: (outcome: SubmitOutcome) => void
     sink.mockImplementationOnce(() => new Promise<SubmitOutcome>((resolve) => { fail = resolve }))
     fireEvent.keyDown(textarea, { key: 'Enter' })
-    expect(attachmentOwner(result.slotCalls).attachments).toEqual([attachments[0]])
+    expect(attachmentOwner(result.slotCalls).attachments).toEqual([])
     await act(async () => { fail({ kind: 'error', text: '图片发送失败' }) })
     await vi.waitFor(() => {
       expect(attachmentOwner(result.slotCalls).attachments).toEqual([attachments[0]])
