@@ -1,6 +1,6 @@
-/* Child session header: the route its latest model request actually used.
-   Passive chrome, so it yields before interactive header actions shrink —
-   but the model name is the point of the label and survives every width. */
+/* Addressed subagent composer seat: the route its latest model request used.
+   Passive beside the send control, so it yields width before interactive
+   controls shrink — but the model name is the point and survives every width. */
 
 .label {
   display: inline-flex;
@@ -38,8 +38,8 @@
   color: var(--dsw-alias-label-secondary);
 }
 
-/* Phone-width headers keep the model: only the passive qualifiers drop, and
-   the name ellipsizes inside the remaining actions width. */
+/* Phone-width composer rows keep the model: only the passive qualifiers drop,
+   and the name ellipsizes inside the remaining control-row width. */
 @container (max-width: 540px) {
   .label {
     max-width: 168px;

@@ -27,8 +27,6 @@ import type { ModelDirectoryState } from './directory.ts'
 import { ModelDirectoryResolver } from './service.ts'
 import type { ModelSelectInjected } from './slots.ts'
 import { ModelSelect } from './ModelSelect.tsx'
-import { SubagentModelLabel } from './SubagentModelLabel.tsx'
-import type { SubagentModelLabelInjected } from './SubagentModelLabel.tsx'
 import { NS, en, ja, es, fr, de, ru, pt, zh, type ModelKey } from './locales.ts'
 import { orderModelProviders } from './provider-order.ts'
 
@@ -36,7 +34,7 @@ export { ModelDirectory } from './directory.ts'
 export type { ModelDirectoryState } from './directory.ts'
 export { ModelDirectoryResolver } from './service.ts'
 export { SubagentModelLabel } from './SubagentModelLabel.tsx'
-export type { SubagentModelLabelProps, SubagentModelLabelInjected } from './SubagentModelLabel.tsx'
+export type { SubagentModelLabelProps } from './SubagentModelLabel.tsx'
 export type { ModelLabelOwner, ModelSelectInjected } from './slots.ts'
 export type { ModelKey } from './locales.ts'
 
@@ -166,9 +164,9 @@ export function apply(ctx: ClientContext): void {
     }), 'ui-model-selection: /model contribution')
   })
 
-  // Entry 2: the composer's named model seat over the SAME directory.
-  // Entry 3: the child session header's read-only route label, which reads the
-  // same directory and never loads or selects (addressed subagents reject both).
+  // Entry 2: the composer's named model seat over the SAME directory. An
+  // addressed subagent session renders the seat's read-only route label there
+  // instead, so the model sits beside its send control like the main session's.
   ctx.inject(['slots', 'modelDirectories'], (scope: ClientContext) => {
     const models = scope.modelDirectories
     const sessions = scope.sessions
@@ -195,16 +193,5 @@ export function apply(ctx: ClientContext): void {
         }
       },
     }, ModelSelect))
-    scope.slots.inject('conversation.session.header.actions', () => scope.slots.register({
-      name: 'conversation.session.header.actions',
-      id: 'subagent-model',
-      // Static session context beside the preset label (-10); the subagent
-      // catalog follows at 10.
-      order: -5,
-      locale: NS,
-      inject: (sessionId): SubagentModelLabelInjected => ({
-        hooks: { directory: models.directoryFor(sessionId).store },
-      }),
-    }, SubagentModelLabel))
   })
 }

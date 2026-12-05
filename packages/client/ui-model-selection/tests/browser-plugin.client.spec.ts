@@ -21,8 +21,6 @@ import { ReasoningEffortId } from '@deepseek-ai/dsh-llm/brand'
 import type { CommandContribution, PopupSelectSpec, SelectOption } from '@deepseek-ai/dsh-client-ui-commands/client'
 import type { ModelSelectInjected } from '../src/client/slots.ts'
 import { apply, inject } from '../src/client/index.ts'
-import { SubagentModelLabel } from '../src/client/SubagentModelLabel.tsx'
-import type { SubagentModelLabelInjected } from '../src/client/SubagentModelLabel.tsx'
 import { zh } from '../src/client/locales.ts'
 
 const sid = (k: string): SessionId => k as SessionId
@@ -199,7 +197,7 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
       inject: ((sessionId: SessionId) => ModelSelectInjected) | undefined
       locale?: string
     },
-    header: () => seats.get('conversation.session.header.actions')!,
+    header: () => seats.get('conversation.session.header.actions'),
     hostCurrent: () => selected,
     rejectSelection: () => {
       selectionFailure = new RemoteError('session/writer-held', 'writer held', { sessionId: sid('owned') })
@@ -600,28 +598,25 @@ it.each([false, true])('reports accepted switches with blank=%s and no refused s
   } finally { await scope.fiber.dispose(); await b.ctx.fiber.dispose() }
 })
 
-describe('ui-model-selection subagent header label', () => {
-  it('registers the child header label as read-only model chrome', async () => {
+describe('ui-model-selection subagent model seat', () => {
+  it('leaves the session header without a model seat', async () => {
     const b = await bench()
     try {
-      const header = b.header()
-      expect(header.component).toBe(SubagentModelLabel)
-      expect(header.id).toBe('subagent-model')
-      expect(header.order).toBe(-5)
-      expect(header.locale).toBe('model')
-      expect(header.inject).toBeTypeOf('function')
+      expect(b.header()).toBeUndefined()
     } finally {
       await b.ctx.fiber.dispose()
     }
   })
 
-  it('derives the actual route from the recorded request without loading or selecting', async () => {
+  it('renders the addressed subagent seat as read-only over its recorded request route', async () => {
     const b = await bench()
     try {
       b.mint('child')
       b.address('child')
-      const face = b.header().inject!(sid('child')) as SubagentModelLabelInjected
-      const store = face.hooks.directory
+      const face = b.seat().inject!(sid('child'))
+      // An addressed subagent session keeps the composer seat, now read-only.
+      expect(face.available).toBe(false)
+      const store = face.directory
       await vi.waitFor(() => { expect(store.getSnapshot().status).toBe('ready') })
       // Not started yet: no route is named, while the composer's fallback
       // selection already points at the Host default.
@@ -646,20 +641,21 @@ describe('ui-model-selection subagent header label', () => {
     }
   })
 
-  it('keeps each child header label on its own directory', async () => {
+  it('keeps each addressed subagent seat on its own directory', async () => {
     const b = await bench()
     try {
       b.mint('a')
       b.mint('b')
       b.address('a')
       b.address('b')
-      const first = b.header().inject!(sid('a')) as SubagentModelLabelInjected
-      const second = b.header().inject!(sid('b')) as SubagentModelLabelInjected
-      expect(first.hooks.directory).not.toBe(second.hooks.directory)
+      const first = b.seat().inject!(sid('a'))
+      const second = b.seat().inject!(sid('b'))
+      expect(first.available).toBe(false)
+      expect(first.directory).not.toBe(second.directory)
       b.setProjected(sid('a'), { lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-pro' }, next: null })
       b.setProjected(sid('b'), { lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-flash' }, next: null })
-      expect(first.hooks.directory.getSnapshot().used).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-pro' })
-      expect(second.hooks.directory.getSnapshot().used).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
+      expect(first.directory.getSnapshot().used).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-pro' })
+      expect(second.directory.getSnapshot().used).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
     } finally {
       await b.ctx.fiber.dispose()
     }

@@ -63,9 +63,9 @@ composer 菜单中的模型名称和推理等级均使用 400（regular）字重
 
 会话级列表 slot `conversation.input.model.options` 在模型与推理等级选项下方追加控件。Owner props 提供 `locked`、`reportFailure(message)` 和 `dismiss()`，后者关闭菜单并同步聚焦触发按钮，供贡献方随后打开其他浮层；贡献方读取自身投影并提供专用命令。启用的开关按钮参与菜单键盘导航。
 
-### 子代理页头模型标签
+### 子代理输入框模型位
 
-已寻址 subagent 会话的页头显示一个紧凑的只读标签，标注该子代理最近一次模型请求实际使用的提供方与模型。标签读取会话常驻目录的 `used`，它与 composer 位折叠自同一份持久 `modelSelection` 投影：尚未被请求记录的切换不会被标注，尚未发出请求的子会话不显示标签，而不是显示 Host 默认模型。父会话页头不渲染任何内容。目录仍包含该提供方／模型组合时使用目录显示名称，否则原样显示记录的 ID，未知模型不会被改名。标签过长时省略；宽度低于 540px 时隐藏图标、提供方与分隔符，只保留模型名。它不带控件：已寻址 subagent 会话不公开模型选择。
+已寻址 subagent 会话的输入框在模型位显示一个紧凑的只读标签——与主会话交互式模型控件相同的位置，紧邻发送按钮。标签标注该子代理最近一次模型请求实际使用的提供方与模型，读取会话常驻目录的 `used`，它与交互式模型位折叠自同一份持久 `modelSelection` 投影：尚未被请求记录的切换不会被标注，尚未发出请求的子会话不显示标签，而不是显示 Host 默认模型。主会话保持原有交互式模型位不变。目录仍包含该提供方／模型组合时使用目录显示名称，否则原样显示记录的 ID，未知模型不会被改名。标签过长时省略；宽度低于 540px 时隐藏图标、提供方与分隔符，只保留模型名。它不带控件：已寻址 subagent 会话不公开模型选择。
 
 -----
 
@@ -79,7 +79,7 @@ composer 菜单中的模型名称和推理等级均使用 400（regular）字重
 
 composer 的 `ModelSelect` 与 `/model` 选项构建器共用[提供方排序](src/client/provider-order.ts)，两个搜索框均在每个提供方内使用 `rankByName`。命令通过 [popupSelect API](../ui-commands/README.zh.md#use-this-package) 提供可选分组与 `searchMode: 'fuzzy-label'`；两个入口均使用 `MenuGroup`，并在渲染分组变化时重建其吸顶观察器。命令弹窗撑满 composer 浮层，按钮则保留紧凑菜单。
 
-两个入口共用一份由 `ModelDirectoryResolver`（`ctx.modelDirectories`）持有的会话级目录：`/model` popupSelect 贡献项（经 `ctx.commandUi` 注册）与 composer 的具名 `conversation.input.model` 位都经 `session.models` 加载会话的可用目录、经 `session.selectModel` 通过同一个 `ModelDirectory` 实例提交，因此任一入口所做的切换正是另一个入口接下来显示的。目录加载与选择共享一个代次计数器，旧响应不会覆盖新结果。目录把最近一次提交的选择发布为 `pending`，直到它完成或被连接重置作废；连接重置丢弃所有常驻投影，并在显示前重新拉取 Host 恢复的选择。目录按会话惰性解析，随会话作用域一并 dispose（资源释放）；已寻址 subagent 会话不公开任一个模型选择入口。第三个只读位——子会话页头的 `conversation.session.header.actions` 标签——读取同一目录的 `used` 字段，既不 load 也不 select，因此查看 subagent 不会激活或写入它。`used` 即投影的 `lastUsed`，绝不会回退到 Host 默认模型。每份常驻目录都会直接在转发的 `llm/adapters-updated`、`llm/models-updated`、`settings/document-updated` 与凭据更新事件上重拉。
+两个入口共用一份由 `ModelDirectoryResolver`（`ctx.modelDirectories`）持有的会话级目录：`/model` popupSelect 贡献项（经 `ctx.commandUi` 注册）与 composer 的具名 `conversation.input.model` 位都经 `session.models` 加载会话的可用目录、经 `session.selectModel` 通过同一个 `ModelDirectory` 实例提交，因此任一入口所做的切换正是另一个入口接下来显示的。目录加载与选择共享一个代次计数器，旧响应不会覆盖新结果。目录把最近一次提交的选择发布为 `pending`，直到它完成或被连接重置作废；连接重置丢弃所有常驻投影，并在显示前重新拉取 Host 恢复的选择。目录按会话惰性解析，随会话作用域一并 dispose（资源释放）；已寻址 subagent 会话不公开任一个模型选择入口；其输入框模型位改为渲染只读标签。该标签读取同一目录的 `used` 字段，既不 load 也不 select，因此查看 subagent 不会激活或写入它。`used` 即投影的 `lastUsed`，绝不会回退到 Host 默认模型。每份常驻目录都会直接在转发的 `llm/adapters-updated`、`llm/models-updated`、`settings/document-updated` 与凭据更新事件上重拉。
 
 </details>
 

@@ -2,21 +2,21 @@
 # section, a hash of its English and Chinese blocks outside code blocks and generated regions.
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write .agents/notes/implemented/feature/2026-12-05-subagent-header-model.md
-/agent-note-subagent-header-model-label:
-  en: e604061af17d6f50
-  zh: 906e69a9140b4cb9
-/agent-note-subagent-header-model-label/problem:
-  en: 77d875721c1ae57f
-  zh: ec2e49be278e2793
-/agent-note-subagent-header-model-label/decision:
-  en: c61178e17b9d21be
-  zh: 7d6c420fa3648553
-/agent-note-subagent-header-model-label/testing:
-  en: 4021f1056c8ac95a
-  zh: 9b4c50c04bb54f81
-/agent-note-subagent-header-model-label/alternatives-considered:
-  en: a800684815945346
-  zh: 125ead545ea0e585
-/agent-note-subagent-header-model-label/consequences:
-  en: e35c27ce251306d8
-  zh: 420d6919742274a0
+/agent-note-subagent-composer-model-seat:
+  en: 8cd64a17af7cb7cb
+  zh: 9b80ae609a2c1551
+/agent-note-subagent-composer-model-seat/problem:
+  en: f94af6606a9e1dcb
+  zh: d96a306864cca811
+/agent-note-subagent-composer-model-seat/decision:
+  en: 896da72ef14d4568
+  zh: a1e8f55541a5fca0
+/agent-note-subagent-composer-model-seat/testing:
+  en: ac7cd340165fe5b9
+  zh: 642c0859d07083ab
+/agent-note-subagent-composer-model-seat/alternatives-considered:
+  en: 462815b7582c1201
+  zh: 286e68b363cef4d9
+/agent-note-subagent-composer-model-seat/consequences:
+  en: 457f83777325d641
+  zh: 906e5578da71c743

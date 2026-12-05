@@ -41,6 +41,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ModelLabelOwner, ModelSelectInjected } from './slots.ts'
+import { SubagentModelLabel } from './SubagentModelLabel.tsx'
 import css from './ModelSelect.module.css'
 import { orderModelProviders } from './provider-order.ts'
 
@@ -214,7 +215,9 @@ export function ModelSelect(
     }
   }, [open, pane, activeModelIndex, visibleModels])
 
-  if (!available) return null
+  // An addressed subagent session has no Agent-bound selection: the same seat
+  // shows the route it actually ran instead of disappearing beside the send button.
+  if (!available) return <SubagentModelLabel state={state} t={t} />
 
   const show = (): void => {
     setSelectionFocus(false)

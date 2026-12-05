@@ -1,10 +1,10 @@
 /**
- * Narrow-header CSS contract for the subagent model label.
+ * Narrow composer-row CSS contract for the subagent model label.
  *
- * jsdom evaluates neither container queries nor the header's width, so the
- * stylesheet itself is the contract: a phone-width header must keep the model
- * name visible — dropping only the passive icon, provider, and separator —
- * while desktop keeps provider and model with ellipsis. The regression this
+ * jsdom evaluates neither container queries nor the row's width, so the
+ * stylesheet itself is the contract: a phone-width composer row must keep the
+ * model name visible — dropping only the passive icon, provider, and separator
+ * — while desktop keeps provider and model with ellipsis. The regression this
  * guards against is a `display: none` on the label (or its model half) at
  * narrow widths, which made the actual model disappear on phones.
  */
@@ -41,9 +41,9 @@ function declarations(source: string, selector: string): string[] {
 const HIDING = /(?:display:\s*none|visibility:\s*hidden)/
 
 const narrow = /@container \(max-width: 540px\) \{([\s\S]*?)\n\}/.exec(rules)?.[1]
-if (narrow === undefined) throw new Error('SubagentModelLabel.module.css exposes no narrow-header container rule')
+if (narrow === undefined) throw new Error('SubagentModelLabel.module.css exposes no narrow composer-row container rule')
 
-describe('subagent model label narrow-header contract', () => {
+describe('subagent model label narrow composer-row contract', () => {
   it('keeps the model name visible at phone width', () => {
     const model = declarations(narrow, '.model')
     expect(model).not.toHaveLength(0)
@@ -69,7 +69,7 @@ describe('subagent model label narrow-header contract', () => {
     }
   })
 
-  it('bounds the narrow label and lets it shrink inside the header actions', () => {
+  it('bounds the narrow label and lets it shrink inside the composer row', () => {
     const label = declarations(narrow, '.label').join('\n')
     expect(label).toMatch(/max-width:\s*168px/)
     // A percentage or automatic minimum width would refuse to shrink and push the name out.

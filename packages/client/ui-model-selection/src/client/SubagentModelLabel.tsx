@@ -1,41 +1,31 @@
 /**
- * The child session header's read-only model label.
+ * The addressed subagent session's read-only model label, rendered in the
+ * composer's `conversation.input.model` seat — the same place the main session
+ * shows its interactive model control, beside the send button.
  *
- * It names the route a subagent actually used — the `used` field of the same
- * per-session directory the composer and /model popup render from, folded from
- * the Session's durable `modelSelection` projection. The label is passive: an
- * addressed subagent session exposes no model controls, so a control here
- * would promise a switch the Host refuses. A child that has not recorded a
- * request yet reads no route and renders nothing, rather than borrowing the
- * Host default the composer's selection state falls back to. The parent
- * (non-subagent) header renders nothing, so main-session chrome is unchanged.
+ * It names the route a subagent actually used: the `used` field of the same
+ * per-session directory the seat and /model popup render from, folded from the
+ * Session's durable `modelSelection` projection. The label is passive because
+ * an addressed subagent session has no Agent-bound model selection. A child
+ * that has not recorded a request yet reads no route and renders nothing,
+ * rather than borrowing the Host default the composer's selection state falls
+ * back to. The main session never takes this branch and keeps its interactive
+ * seat unchanged.
  */
-import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { ModelProviderGroup } from '@deepseek-ai/dsh-api-session-controller/types'
-import {
-  IconDataOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives'
-import type { InjectFace, PropsLocale, PropsRuntime, TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
-// Type-only: pulls the ui-conversation SlotMap merge (the header actions).
-import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import { IconDataOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ModelDirectoryState } from './directory.ts'
 import { NS } from './locales.ts'
 import css from './SubagentModelLabel.module.css'
 
-/** Registration-side business face: the resident directory of the rendered Session. */
-export interface SubagentModelLabelInjected {
-  hooks: {
-    /** Per-session directory bound by the renderer as `useDirectory`. */
-    directory: SnapshotStore<ModelDirectoryState>
-  }
+/** Props of the read-only label: the resident directory snapshot and copy. */
+export interface SubagentModelLabelProps {
+  /** The subagent session's resident model directory snapshot. */
+  state: ModelDirectoryState
+  /** Model-namespace translate thunk. */
+  t: TranslateNS<typeof NS>
 }
-
-/** Full props for the session-header model label. */
-export type SubagentModelLabelProps =
-  PropsRuntime<'conversation.session.header.actions'>
-  & PropsLocale<typeof NS>
-  & InjectFace<SubagentModelLabelInjected>
 
 /** Provider heading copy: the account route uses its localized display name. */
 function providerName(
@@ -56,18 +46,13 @@ function modelName(groups: readonly ModelProviderGroup[], providerId: string, mo
 
 /**
  * Render the route this subagent's latest model request used.
- * @param props - standard session seat (snapshot + directory hook) and copy.
- * @returns the compact label, or null for the parent header, or when no
- *   durable request route exists yet (no model is named rather than a guess).
+ * @param props - the session's directory snapshot and model copy.
+ * @returns the compact label, or null when no durable request route exists
+ *   yet (no model is named rather than a guess).
  */
-export function SubagentModelLabel({
-  useSession, useDirectory, t,
-}: SubagentModelLabelProps) {
-  const isSubagent = useSession(snapshot => snapshot.subagent !== null)
-  const used = useDirectory(state => state.used)
-  const groups = useDirectory(state => state.groups)
-  if (!isSubagent || used === null) return null
-  if (used.provider === '') return null
+export function SubagentModelLabel({ state, t }: SubagentModelLabelProps) {
+  const { used, groups } = state
+  if (used === null || used.provider === '') return null
   const provider = providerName(groups, used.provider, t)
   const model = used.model === '' ? undefined : modelName(groups, used.provider, used.model)
   return (
