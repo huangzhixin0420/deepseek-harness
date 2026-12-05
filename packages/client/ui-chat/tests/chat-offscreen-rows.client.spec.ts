@@ -1,8 +1,10 @@
 /**
- * Offscreen flow rows skip layout and paint. jsdom has no layout, so these read
- * the declarations that let the browser skip a row below the viewport, and the
- * containment they must not grow into: the inline axis, collapsed and empty
- * Seats, and the running status.
+ * Flow rows keep their real box while off screen. jsdom has no layout, so this
+ * contract reads the stylesheet: no rule may skip layout or paint for a flow
+ * row, because a substituted block size changes the column's `scrollHeight`
+ * and makes scroll anchoring jump while a reader pages through a long session.
+ * The retained constraints cover the inline axis, collapsed and empty Seats,
+ * the flow-item identity boundary, and the running status.
  */
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -11,60 +13,91 @@ import { describe, expect, it } from 'vitest'
 const read = (name: string): string =>
   readFileSync(fileURLToPath(new URL(`../src/client/chat/${name}`, import.meta.url)), 'utf8')
 
+const withoutComments = (source: string): string => source.replace(/\/\*[\s\S]*?\*\//g, ' ')
+
+interface Rule {
+  selector: string
+  declarations: string[]
+}
+
+const rules = (source: string): Rule[] => {
+  const rules: Rule[] = []
+  for (const match of withoutComments(source).matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const declarations = (match[2] ?? '').split(';').map(part => part.trim()).filter(Boolean)
+    rules.push({ selector: (match[1] ?? '').trim(), declarations })
+  }
+  return rules
+}
+
 const declarationsFrom = (source: string, selector: string): string[] => {
-  const declarationText = source.replace(/\/\*[\s\S]*?\*\//g, ' ')
-  const rule = new RegExp(`(?:^|[{}])\\s*${selector.replace(/[.[\]():*+^$\\]/g, '\\$&')}\\s*\\{([^{}]*)\\}`).exec(declarationText)
-  if (rule === null) throw new Error(`no \`${selector}\` rule`)
-  return (rule[1] ?? '').split(';').map(part => part.trim()).filter(Boolean)
+  const rule = rules(source).find(candidate => candidate.selector === selector)
+  if (rule === undefined) throw new Error(`no \`${selector}\` rule`)
+  return rule.declarations
 }
 
 /** Selectors of every rule declaring `property`, with comments removed. */
-const selectorsDeclaring = (source: string, property: string): string[] => {
-  const declarationText = source.replace(/\/\*[\s\S]*?\*\//g, ' ')
-  const selectors: string[] = []
-  for (const match of declarationText.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    const body = match[2] ?? ''
-    if (new RegExp(`(?:^|;)\\s*${property}\\s*:`).test(body)) selectors.push((match[1] ?? '').trim())
-  }
-  return selectors
-}
+const selectorsDeclaring = (source: string, property: string): string[] =>
+  rules(source)
+    .filter(rule => rule.declarations.some(declaration => new RegExp(`^${property}\\s*:`).test(declaration)))
+    .map(rule => rule.selector)
 
 const css = read('ChatView.module.css')
-const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, ' ')
+
+/** Every containment property that substitutes a size for real layout, both axes. */
+const OFFSCREEN_PROPERTIES = [
+  'content-visibility',
+  'contain-intrinsic-block-size',
+  'contain-intrinsic-inline-size',
+  'contain-intrinsic-size',
+  'contain-intrinsic-width',
+  'contain-intrinsic-height',
+]
 
 describe('Offscreen flow rows', () => {
-  it('skip layout and paint below the viewport through the block axis only', () => {
-    // The row keeps its place in the flow at the block size it last rendered;
-    // 800px covers a row that has never been on screen. Inline size is left
-    // alone, so a skipped row is exactly as wide as a rendered one.
-    expect(declarationsFrom(css, '.flowItem:not([hidden])')).toEqual(expect.arrayContaining([
-      'content-visibility: auto',
-      'contain-intrinsic-block-size: auto 800px',
-    ]))
+  it('keep real layout instead of estimating an off-screen block size', () => {
+    // An estimated block size is swapped for the measured one as a row enters
+    // or leaves the viewport. That delta moves every row below it, so the
+    // column's scrollHeight and the reader's anchor jump on a long session.
+    const flowRows = rules(css).filter(rule => rule.selector.includes('flowItem'))
+    expect(flowRows.length).toBeGreaterThan(0)
+    for (const rule of flowRows) {
+      for (const declaration of rule.declarations) {
+        expect(declaration, `${rule.selector} must not skip off-screen layout`).not.toMatch(/^(?:content-visibility|contain-intrinsic-[a-z-]+)\s*:/)
+      }
+    }
+  })
+
+  it('never declare off-screen containment anywhere in the chat stylesheet', () => {
+    for (const property of OFFSCREEN_PROPERTIES) {
+      expect(selectorsDeclaring(css, property)).toEqual([])
+    }
+  })
+
+  it('keep the flow-item identity boundary', () => {
+    // The row stays the neutral measurement/mount unit for a virtualizer that
+    // never changes the column gap.
+    expect(declarationsFrom(css, '.flowItem')).toEqual(['min-width: 0'])
   })
 
   it('never constrain the inline axis with a two-axis shorthand', () => {
     // `contain-intrinsic-size` sets both axes from one value; a row would then
     // lay out at that width instead of the column's, changing line breaking.
-    expect(withoutComments).not.toMatch(/contain-intrinsic-size\s*:/)
-    expect(withoutComments).not.toMatch(/contain-intrinsic-inline-size\s*:/)
-    expect(withoutComments).not.toMatch(/contain-intrinsic-width\s*:/)
+    for (const property of ['contain-intrinsic-size', 'contain-intrinsic-inline-size', 'contain-intrinsic-width']) {
+      expect(selectorsDeclaring(css, property)).toEqual([])
+    }
   })
 
-  it('apply to flow rows alone', () => {
-    expect(selectorsDeclaring(css, 'content-visibility')).toEqual(['.flowItem:not([hidden])'])
-  })
-
-  it('leave collapsed rows on the UA rule that keeps their searchable box', () => {
-    // `hidden="until-found"` is the UA's `content-visibility: hidden`; an
-    // unconditional `content-visibility: auto` here would un-collapse the row.
+  it('leave collapsed and empty rows on their zero-height rule', () => {
+    // `hidden="until-found"` keeps the UA's own content-visibility: hidden and
+    // stays searchable; an unconditional rule here would un-collapse the row.
     const hiddenRows = '.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty))'
-    expect(declarationsFrom(css, hiddenRows)).toEqual(expect.arrayContaining(['height: 0']))
-    expect(declarationsFrom(css, hiddenRows)).not.toEqual(expect.arrayContaining(['content-visibility: auto']))
+    expect(declarationsFrom(css, hiddenRows)).toEqual(['height: 0'])
   })
 
   it('leave the running status rendering', () => {
     expect(selectorsDeclaring(css, 'content-visibility')).not.toContain('.running')
-    expect(declarationsFrom(css, '.running')).not.toEqual(expect.arrayContaining(['content-visibility: auto']))
+    for (const rule of rules(css).filter(candidate => candidate.selector.includes('.running'))) {
+      expect(rule.declarations.some(declaration => /^content-visibility\s*:/.test(declaration))).toBe(false)
+    }
   })
 })

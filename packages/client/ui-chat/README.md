@@ -204,9 +204,9 @@ Markdown files, links, images, reference chips, and tool-file controls forward e
 <a id="offscreen-row-rendering"></a>
 ## Offscreen row rendering
 
-Flow rows use `content-visibility: auto`, so a row scrolled past the viewport skips its own layout and paint work. `contain-intrinsic-block-size: auto 800px` keeps its place in the flow: a row that already rendered reuses the block size it measured, while 800px covers a row before its first paint. Only the block axis is constrained — inline size still comes from the message column, so no row changes width or line breaking, and the two-axis `contain-intrinsic-size` shorthand is not used.
+Flow rows keep their measured box while off screen. Every row stays in normal flow at the height it already laid out at, so the column's `scrollHeight` always matches the rendered content and scroll anchoring never reconciles an estimate with a real height. An earlier `content-visibility: auto` plus `contain-intrinsic-block-size: auto 800px` pair was removed for that reason: swapping the estimate for the measured height moved the reader while paging upward on a long mobile session (a single page shortened `scrollHeight` by 2120px and jumped the position by 2395px). Do not reintroduce an off-screen block-size estimate or a two-axis `contain-intrinsic-size` shorthand here without proving anchoring stays stable.
 
-A row that enters the viewport renders again, and its contents become visible in that same frame. Rows stay in the DOM with their Session keys, so selection, anchor lookup, and browser find still address them; a find match brings its row into the viewport, which restores its layout. Collapsed `hidden="until-found"` rows keep the browser's `content-visibility: hidden` box, empty Seats keep their zero height, and the running status is never skipped.
+Rows stay in the DOM with their Session keys, so selection, anchor lookup, and browser find still address them. Collapsed `hidden="until-found"` rows keep the browser's own `content-visibility: hidden` box, empty Seats keep their zero height, and the running status is never skipped.
 
 <a id="model-experience"></a>
 ## Model Experience

@@ -204,9 +204,9 @@ Markdown 文件、链接、图片、引用 chip 和工具文件控件将明确�
 <a id="offscreen-row-rendering"></a>
 ## 离屏行渲染
 
-流程行使用 `content-visibility: auto`：滚出视口的行跳过自身的布局与绘制。`contain-intrinsic-block-size: auto 800px` 让这些行仍占据流中的位置——已渲染过的行沿用上次实测的块尺寸，首次绘制前的行按 800px 占位。约束只作用于块方向：行内尺寸仍由消息列决定，宽度与换行都不变，也不使用同时约束两个方向的 `contain-intrinsic-size` 简写。
+流程行在离屏时保留实测盒子。每一行都按已布局的高度留在正常流中，因此消息列的 `scrollHeight` 始终与已渲染内容一致，滚动锚定不需要在预估值与实测高度之间做换算。此前的 `content-visibility: auto` 加 `contain-intrinsic-block-size: auto 800px` 组合正因此被撤回：长会话在手机上向上翻页时，预估值与实测高度的替换会把阅读位置往回拖（单次上翻 `scrollHeight` 缩短 2120px、位置跳 2395px）。在没有证明锚定稳定的前提下，不要在这里重新引入离屏块尺寸预估，也不要使用同时约束两个方向的 `contain-intrinsic-size` 简写。
 
-行进入视口即恢复渲染，内容在同一帧内可见。行连同会话键保留在 DOM 中，因此文本选择、锚点查找与浏览器查找仍能定位到它们；查找命中的行会进入视口并恢复布局。折叠为 `hidden="until-found"` 的行仍保留浏览器的 `content-visibility: hidden` 盒子，空 Seat 保持零高，运行状态永远不会被跳过。
+行连同会话键保留在 DOM 中，因此文本选择、锚点查找与浏览器查找仍能定位到它们。折叠为 `hidden="until-found"` 的行仍保留浏览器的 `content-visibility: hidden` 盒子，空 Seat 保持零高，运行状态永远不会被跳过。
 
 <a id="model-experience"></a>
 ## 模型体验
