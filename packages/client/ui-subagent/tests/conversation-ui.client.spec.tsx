@@ -561,6 +561,92 @@ describe('SubagentHeaderLineage', () => {
     })
   })
 
+  /** Row labels in the order the tree renders them. */
+  const rowOrder = (): string[] => screen.getAllByRole('treeitem')
+    .map(row => row.getAttribute('aria-label')?.split(' ')[0] ?? '')
+
+  it('lists running members first while each group keeps catalog order', () => {
+    const entries: CatalogFixture['entries'] = [
+      { id: 'idle-a' as SessionId, mode: 'one-shot', label: 'idle-a', activity: 'inactive' },
+      { id: 'run-a' as SessionId, mode: 'continuable', label: 'run-a', activity: 'running' },
+      { id: 'idle-b' as SessionId, mode: 'one-shot', label: 'idle-b', activity: 'inactive' },
+      { id: 'run-b' as SessionId, mode: 'continuable', label: 'run-b', activity: 'running' },
+      { id: 'idle-c' as SessionId, mode: 'continuable', label: 'idle-c', activity: 'inactive' },
+    ]
+    const base = catalog({ entries })
+    const view = render(<HeaderCatalog {...props(base)} />)
+    fireEvent.click(screen.getByRole('button', { name: /5 个子智能体/ }))
+    expect(rowOrder()).toEqual(['run-a', 'run-b', 'idle-a', 'idle-b', 'idle-c'])
+
+    view.rerender(<HeaderCatalog {...props(catalog({
+      entries: entries.map(entry => ({ ...entry, activity: 'running' as const })),
+    }))} />)
+    expect(rowOrder()).toEqual(['idle-a', 'run-a', 'idle-b', 'run-b', 'idle-c'])
+  })
+
+  it('keeps completed, never-run, and external members in catalog order after running members', () => {
+    const entries: CatalogFixture['entries'] = [
+      { id: 'completed' as SessionId, mode: 'continuable', label: 'completed', activity: 'inactive' },
+      { id: 'external' as SessionId, mode: 'external', label: 'external', activity: 'running' },
+      { id: 'running' as SessionId, mode: 'continuable', label: 'running', activity: 'running' },
+      { id: 'never-run' as SessionId, mode: 'one-shot', label: 'never-run', activity: 'inactive' },
+    ]
+    const summaries: Record<SessionId, SessionSummary> = {
+      ['completed' as SessionId]: {
+        ...summary('completed' as SessionId, 1),
+        projectionValues: { subagentTiming: { settledMs: 1_000, lastTurnCompleted: true } },
+      },
+    }
+    render(<HeaderCatalog {...props(catalog({ entries }), {}, summaries)} />)
+    fireEvent.click(screen.getByRole('button', { name: /4 个子智能体/ }))
+    expect(rowOrder()).toEqual(['running', 'completed', 'external', 'never-run'])
+    expect(screen.getByRole('treeitem', { name: /^completed/ }).querySelector('[data-state="done"]')).not.toBeNull()
+    expect(screen.getByRole('treeitem', { name: /^external/ }).getAttribute('aria-disabled')).toBe('true')
+  })
+
+  it('reorders rows when a child starts running and restores catalog order when it stops', () => {
+    const first = 'idle-a' as SessionId
+    const second = 'idle-b' as SessionId
+    const entries: CatalogFixture['entries'] = [
+      { id: first, mode: 'one-shot', label: 'idle-a', activity: 'inactive' },
+      { id: second, mode: 'one-shot', label: 'idle-b', activity: 'inactive' },
+    ]
+    const base = catalog({ entries })
+    const view = render(<HeaderCatalog {...props(base)} />)
+    fireEvent.click(screen.getByRole('button', { name: /2 个子智能体/ }))
+    expect(rowOrder()).toEqual(['idle-a', 'idle-b'])
+
+    view.rerender(<HeaderCatalog {...props(base, {}, { [second]: { ...summary(second, 1), running: true } })} />)
+    expect(rowOrder()).toEqual(['idle-b', 'idle-a'])
+
+    view.rerender(<HeaderCatalog {...props(base)} />)
+    expect(rowOrder()).toEqual(['idle-a', 'idle-b'])
+  })
+
+  it('orders every expanded level by activity without reordering an all-running level', () => {
+    const entries: CatalogFixture['entries'] = [
+      { id: CHILD, mode: 'continuable', label: 'worker', activity: 'running' },
+      { id: 'idle-a' as SessionId, mode: 'one-shot', label: 'idle-a', activity: 'inactive' },
+    ]
+    const nested = catalog({ entries: [
+      { id: GRANDCHILD, mode: 'continuable', label: 'grand-a', activity: 'inactive' },
+      { id: 'grand-b' as SessionId, mode: 'one-shot', label: 'grand-b', activity: 'running' },
+      { id: 'grand-c' as SessionId, mode: 'one-shot', label: 'grand-c', activity: 'inactive' },
+    ] })
+    render(<HeaderCatalog {...props(catalog({ entries }), { [CHILD]: nested })} />)
+    fireEvent.click(screen.getByRole('button', { name: /2 个子智能体/ }))
+    expect(rowOrder()).toEqual(['worker', 'idle-a'])
+    fireEvent.click(screen.getByRole('button', { name: '展开 worker 的下级子智能体' }))
+    expect(rowOrder()).toEqual(['worker', 'grand-b', 'grand-a', 'grand-c', 'idle-a'])
+  })
+
+  it('renders no catalog rows for an empty catalog', () => {
+    render(<HeaderCatalog {...props(catalog({ entries: [], team: sharedTeam }))} />)
+    fireEvent.click(screen.getByRole('button', { name: '0 个子智能体' }))
+    expect(screen.queryAllByRole('treeitem')).toEqual([])
+    expect(screen.getByText(zh['section.empty'])).toBeTruthy()
+  })
+
   it('selects singular count keys for one direct child', () => {
     const base = props(catalog({
       entries: [{

@@ -243,6 +243,17 @@ function catalogProgress(entries: SubagentCatalogSnapshot['entries'], summaries:
   ].join('\u2002·\u2002')
 }
 
+/** Put members that display a running state first; each group keeps the catalog's own event order. */
+function runningFirst(entries: SubagentCatalogSnapshot['entries']): SubagentCatalogSnapshot['entries'] {
+  // External membership carries no execution status, so it never joins the running group.
+  const promoted = (entry: SubagentCatalogSnapshot['entries'][number]): boolean =>
+    entry.mode !== 'external' && entry.activity === 'running'
+  const running = entries.filter(promoted)
+  return running.length === 0 || running.length === entries.length
+    ? entries
+    : running.concat(entries.filter(entry => !promoted(entry)))
+}
+
 /** Render one catalog level and recurse only through explicitly expanded rows. */
 function CatalogRows({
   parentSessionId, currentSessionId, catalog, catalogs, summaries, expanded, level,
@@ -513,14 +524,15 @@ function CatalogDropdown(props: CatalogDropdownProps) {
       const state = snapshot.state === 'idle'
         ? projected === undefined ? 'idle' : 'ready'
         : snapshot.state === 'migration-required' && projected !== undefined ? 'ready' : snapshot.state
+      const members = (projected ?? []).map(entry => ({
+        ...entry,
+        activity: (statuses.get(entry.id)?.running ?? summaries[entry.id]?.running) === true
+          ? 'running' as const : 'inactive' as const,
+      }))
       return [id, {
         state,
         error: snapshot.error,
-        entries: (projected ?? []).map(entry => ({
-          ...entry,
-          activity: (statuses.get(entry.id)?.running ?? summaries[entry.id]?.running) === true
-            ? 'running' as const : 'inactive' as const,
-        })),
+        entries: runningFirst(members),
       } satisfies SubagentCatalogSnapshot]
     }))
   }, [projections, summaries, statuses])
