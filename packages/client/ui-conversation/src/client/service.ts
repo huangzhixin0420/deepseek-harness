@@ -215,9 +215,9 @@ export class ConversationController extends Service implements IConversation {
   /**
    * Submit ordered draft attachments with text through one host admission. A
    * local submission echo is registered first and published by the Session at
-   * once, so the composer can clear while serialization and the prompt
-   * round-trip start; the round-trip itself begins after the browser can paint
-   * the composer's sending state. The outcome is success as soon as the Host
+   * once, so the composer can clear and become ready again while serialization
+   * and the prompt round-trip start; the round-trip itself begins after the
+   * browser can paint that handover. The outcome is success as soon as the Host
    * accepts the prompt, which an Inbox row carrying the request id can show
    * before the receipt. The echo's observed retirement seeds admitted image
    * previews into the durable cache and removes every attachment from the
@@ -230,7 +230,8 @@ export class ConversationController extends Service implements IConversation {
    * @param attachmentIds - ordered draft-local attachment ids.
    * @param mode - queue or steer delivery selected by composer policy.
    * @param signal - optional cancellation for the complete Host admission.
-   * @param accept - called inside the Session's acceptance, before the echo retires, so the composer settles with it.
+   * @param handoff - called once the Session publishes the echo that owns the
+   *   draft, so the composer is free again before the Host answers.
    * @returns the Host admission outcome; local attachment preparation failures reject.
    */
   async sendSession(
@@ -239,7 +240,7 @@ export class ConversationController extends Service implements IConversation {
     attachmentIds: readonly DraftAttachmentId[],
     mode: InputSubmitMode,
     signal?: AbortSignal,
-    accept?: () => void,
+    handoff?: () => void,
   ): Promise<SubmitOutcome> {
     const attachments = this.resolveDraftAttachments(attachmentIds)
     if (attachments.length !== attachmentIds.length) {
@@ -288,7 +289,6 @@ export class ConversationController extends Service implements IConversation {
       attachments: pendingAttachments,
       onAccept: () => {
         ownership.accepted = true
-        accept?.()
         acceptance.resolve(undefined)
       },
       onRetire: (settlement) => {
@@ -297,6 +297,9 @@ export class ConversationController extends Service implements IConversation {
         else ownership.retiredUnobserved = true
       },
     })
+    // The published echo owns the draft from this instant: the composer is free
+    // again, while this round-trip keeps owning acceptance and its rollback.
+    handoff?.()
     let content: Parameters<SessionFace['prompt']>[0]
     try {
       await nextPaint()

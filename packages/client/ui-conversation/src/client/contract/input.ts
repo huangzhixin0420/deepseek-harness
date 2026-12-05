@@ -313,8 +313,10 @@ export interface InputState {
   /**
    * Submit plane: `adjudicating` while a `/` line is checked against the
    * commands, `submitting` while a claimed command runs, and `sending` while
-   * an ordinary message waits for the Host to accept it. The editor and the
-   * attachments are read-only in all three.
+   * an ordinary message's echo has not yet taken its draft. The editor and
+   * the attachments are read-only in all three. A message whose echo is
+   * published returns to `plain` at once, so the composer is ready for the
+   * next message while its acceptance is still in flight.
    */
   readonly phase: 'plain' | 'adjudicating' | 'claimed' | 'submitting' | 'sending'
   /** Present exactly while claimed/submitting (claim snapshot during flight; submit closure withheld). */
@@ -328,10 +330,11 @@ export interface InputState {
 /**
  * One in-flight submission attempt: the ONLY id concept in the submit plane.
  * Created on enter; carried by adjudicated/submit-settled/sink-settled
- * events; stale attempts are dropped (anti-backwash). Command and message
- * attempts hold the single frozen in-flight slot, so the draft they carry is
- * the one the user sent. release/session teardown aborts the attempt, keeping
- * every promise bounded.
+ * events; stale attempts are dropped (anti-backwash). A claimed command holds
+ * the single frozen in-flight slot; an ordinary message holds it only until
+ * its echo takes the draft, and its settlement afterwards restores that draft
+ * alone. release/session teardown aborts the attempt, keeping every promise
+ * bounded.
  */
 export interface SubmitAttempt {
   readonly seq: number
@@ -383,6 +386,11 @@ export type InputEvent =
     readonly outcome?: SubmitOutcome
     readonly message?: string
   }
+  /**
+   * The Session published the submission echo that now owns the attempt's
+   * draft: the composer is free again, and only a failure still restores it.
+   */
+  | { readonly type: 'echo-published'; readonly attempt: SubmitAttempt }
   /** Settlement of the message being sent: the Host accepted it, or refused it or failed and its draft must return. */
   | { readonly type: 'sink-settled'; readonly attempt: SubmitAttempt; readonly ok: boolean; readonly outcome?: SubmitOutcome; readonly message?: string }
   | { readonly type: 'release' }
@@ -413,6 +421,7 @@ export type InputEffect =
   | { readonly type: 'commit-draft'; readonly retainSuffixOf: string | null }
   /**
    * Put a failed ordinary send back into the composer: the attempt's exact
-   * text, reference chips, quotes, and attachment ids in send order.
+   * text, reference chips, quotes, and attachment ids in send order, ahead of
+   * anything typed after the send.
    */
   | { readonly type: 'restore-draft'; readonly attempt: SubmitAttempt }

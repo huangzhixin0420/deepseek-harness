@@ -621,7 +621,7 @@ describe('draft documents in the input shell', () => {
   })
 
   it.each(['message', 'attachment-only message'] as const)(
-    'refuses draft initialization and attachments while a %s waits for the Host', async (kind) => {
+    'refuses draft initialization and attachments until the %s echo is published', async (kind) => {
       const outcome = Promise.withResolvers<SubmitOutcome>()
       const started = Promise.withResolvers<undefined>()
       const sink = vi.fn<SessionInputDeps['defaultSink']>(() => { started.resolve(undefined); return outcome.promise })
@@ -653,28 +653,122 @@ describe('draft documents in the input shell', () => {
     },
   )
 
-  it('settles a message the moment its sink reports the Host acceptance, before the sink resolves', async () => {
+  it('frees the composer the moment its sink publishes the echo, before the sink resolves', async () => {
     const outcome = Promise.withResolvers<SubmitOutcome>()
-    let accept: (() => void) | undefined
-    const sink = vi.fn<SessionInputDeps['defaultSink']>((_text, _ids, _mode, _signal, onAccept) => {
-      accept = onAccept
+    let handoff: (() => void) | undefined
+    const sink = vi.fn<SessionInputDeps['defaultSink']>((_text, _ids, _mode, _signal, onHandoff) => {
+      handoff = onHandoff
       return outcome.promise
     })
     const shell = makeShell({ defaultSink: sink })
     const sentAttachment = 'sent-image' as DraftAttachmentId
     try {
       shell.addAttachments([sentAttachment])
-      shell.setDraft('accepted early')
+      shell.setDraft('echo owns it')
       shell.submit()
-      await vi.waitFor(() => { expect(accept).toBeDefined() })
+      await vi.waitFor(() => { expect(handoff).toBeDefined() })
+      // Until the Session publishes the echo, the send gesture owns the composer.
       expect(shell.snapshot.phase).toBe('sending')
-      accept?.()
-      // In the same call, so the editor has shrunk before the Session renders the echo.
+      handoff?.()
+      // In the same call, so the composer is ready before the Host answers.
       expect(shell.snapshot).toMatchObject({ phase: 'plain', draft: '', attachmentIds: [] })
+      // The committed message still owns the persisted draft until settlement.
+      expect(shell.requestDraftInitialization({ prompt: 'after handoff', clearPreviousDraft: true })).toBe('applied')
       outcome.resolve({ kind: 'success' })
       await outcome.promise
       await Promise.resolve()
-      expect(shell.snapshot).toMatchObject({ phase: 'plain', draft: '', attachmentIds: [] })
+      expect(shell.snapshot).toMatchObject({ phase: 'plain', draft: 'after handoff' })
+    } finally {
+      shell.dispose()
+      outcome.resolve({ kind: 'error' })
+      await outcome.promise
+    }
+  })
+
+  it('restores a late failed message ahead of the draft typed after it', async () => {
+    const outcome = Promise.withResolvers<SubmitOutcome>()
+    let handoff: (() => void) | undefined
+    const sink = vi.fn<SessionInputDeps['defaultSink']>((_text, _ids, _mode, _signal, onHandoff) => {
+      handoff = onHandoff
+      return outcome.promise
+    })
+    const shell = makeShell({ defaultSink: sink })
+    try {
+      shell.setDraft('late failure')
+      shell.submit()
+      await vi.waitFor(() => { expect(handoff).toBeDefined() })
+      handoff?.()
+      // The composer is free while the Host withholds its answer, so the user
+      // starts the next message.
+      shell.setDraft('next question')
+      expect(shell.snapshot).toMatchObject({ phase: 'plain', draft: 'next question' })
+      outcome.resolve({ kind: 'error', text: '回执丢失' })
+      await vi.waitFor(() => {
+        expect(shell.snapshot).toMatchObject({ phase: 'plain', draft: 'late failure\n\nnext question' })
+      })
+      expect(shell.snapshot.occurrences).toEqual([])
+      expect(shell.notices.getSnapshot()?.text).toBe('回执丢失')
+    } finally {
+      shell.dispose()
+      outcome.resolve({ kind: 'error' })
+      await outcome.promise
+    }
+  })
+
+  it('keeps the reference chips typed after a send whose echo is still unaccepted', async () => {
+    const outcome = Promise.withResolvers<SubmitOutcome>()
+    let handoff: (() => void) | undefined
+    const sink = vi.fn<SessionInputDeps['defaultSink']>((_text, _ids, _mode, _signal, onHandoff) => {
+      handoff = onHandoff
+      return outcome.promise
+    })
+    const shell = makeShell({ defaultSink: sink })
+    try {
+      shell.setDraft('earlier message')
+      shell.submit()
+      await vi.waitFor(() => { expect(handoff).toBeDefined() })
+      handoff?.()
+      shell.setDraft(documentOf('look at ', file))
+      outcome.resolve({ kind: 'error', text: 'late failure' })
+      await vi.waitFor(() => {
+        expect(shell.snapshot.draft).toBe('earlier message\n\nlook at @src/main.ts')
+      })
+      expect(shell.draftSnapshot.references).toMatchObject([
+        { ref: '@src/main.ts', label: 'main.ts', offset: 'earlier message\n\nlook at '.length },
+      ])
+      expect(chips(shell)).toHaveLength(1)
+      expect(shell.notices.getSnapshot()?.text).toBe('late failure')
+    } finally {
+      shell.dispose()
+      outcome.resolve({ kind: 'error' })
+      await outcome.promise
+    }
+  })
+
+  it('leaves a draft typed after an attachment-only message untouched when its echo fails late', async () => {
+    const outcome = Promise.withResolvers<SubmitOutcome>()
+    let handoff: (() => void) | undefined
+    const sink = vi.fn<SessionInputDeps['defaultSink']>((_text, _ids, _mode, _signal, onHandoff) => {
+      handoff = onHandoff
+      return outcome.promise
+    })
+    const shell = makeShell({ defaultSink: sink })
+    const sentAttachment = 'image-only-sent' as DraftAttachmentId
+    try {
+      shell.addAttachments([sentAttachment])
+      shell.submit()
+      await vi.waitFor(() => { expect(handoff).toBeDefined() })
+      handoff?.()
+      shell.setDraft('typed while it waited')
+      outcome.resolve({ kind: 'error', text: '图片发送失败' })
+      await vi.waitFor(() => {
+        expect(shell.snapshot).toMatchObject({
+          phase: 'plain',
+          draft: 'typed while it waited',
+          attachmentIds: [sentAttachment],
+        })
+      })
+      expect(shell.draftSnapshot.references).toEqual([])
     } finally {
       shell.dispose()
       outcome.resolve({ kind: 'error' })

@@ -125,3 +125,36 @@ function copyReference(reference: DraftReference): DraftReference {
     ...(reference.invalid === undefined ? {} : { invalid: reference.invalid }),
   }
 }
+
+/**
+ * Whether a draft carries no content the composer would lose.
+ * @param draft - semantic draft snapshot to judge.
+ * @returns true when the draft holds no text, reference, quote, or command.
+ */
+export function isEmptyDraft(draft: DraftSnapshot): boolean {
+  return draft.text === '' && draft.references.length === 0
+    && (draft.quotes?.length ?? 0) === 0 && draft.command === undefined
+}
+
+/** Separator between a restored failed message and content typed after it. */
+const RESTORE_SEPARATOR = '\n\n'
+
+/**
+ * Put a failed message's draft ahead of what the composer holds now, keeping
+ * both: text, reference chips, and quotes of the older draft keep their spans,
+ * and every span of the newer one shifts past the restored text. A leading
+ * command claim cannot survive content placed before its token, so it is
+ * dropped; its spelling stays in the text and Enter still adjudicates it.
+ * @param older - the failed message's draft, restored first.
+ * @param newer - the draft the composer holds now, kept after it.
+ * @returns one draft carrying both, in send order.
+ */
+export function mergeOutgoingDraft(older: DraftSnapshot, newer: DraftSnapshot): DraftSnapshot {
+  const shift = older.text.length + RESTORE_SEPARATOR.length
+  const quotes = [...older.quotes ?? [], ...(newer.quotes ?? []).map(quote => ({ ...quote, offset: quote.offset + shift }))]
+  return {
+    text: older.text + RESTORE_SEPARATOR + newer.text,
+    references: [...older.references, ...newer.references.map(reference => ({ ...reference, offset: reference.offset + shift }))],
+    ...quotes.length === 0 ? {} : { quotes },
+  }
+}

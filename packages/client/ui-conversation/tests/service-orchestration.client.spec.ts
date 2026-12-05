@@ -173,7 +173,7 @@ describe('ConversationController', () => {
       b.shell.submit()
       // The committed attachment left the rail with the draft; teardown must
       // still release the preview the in-flight message owns.
-      expect(b.shell.snapshot).toMatchObject({ phase: 'sending', attachmentIds: [] })
+      expect(b.shell.snapshot).toMatchObject({ phase: 'plain', attachmentIds: [] })
       await b.runtime.sessions.disposeScopes()
       expect(b.root.resolveDraftAttachments([attachment.id])).toEqual([])
       expect(revoked).toHaveBeenCalledWith('blob:detached')
@@ -738,23 +738,73 @@ describe('sendSession submission echo', () => {
     await b.runtime.dispose()
   })
 
-  it('reports success once the Session accepts the prompt, ahead of a receipt that later fails', async () => {
+  it('hands the composer off once the echo is published, ahead of a receipt that later fails', async () => {
     const b = await echoBench()
     try {
       const session = b.runtime.sessions.binding('s1')!.session
       const receipt = Promise.withResolvers<{ ok: true; value: { accepted: true } }>()
       b.prompt.mockImplementationOnce(() => receipt.promise)
-      const accept = vi.fn()
-      const sending = b.root.sendSession(session, '收件箱先到', [], 'queue', undefined, accept)
+      const handoff = vi.fn()
+      const sending = b.root.sendSession(session, '收件箱先到', [], 'queue', undefined, handoff)
       const echo = await b.begun
+      // The echo owns the draft from publication: the composer is free before
+      // the prompt is even called, let alone accepted.
+      expect(handoff).toHaveBeenCalledOnce()
+      expect(b.prompt).not.toHaveBeenCalled()
       await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
       echo.onAccept?.()
-      // The composer settles inside the Session's acceptance, before the echo renders.
-      expect(accept).toHaveBeenCalledOnce()
       await expect(sending).resolves.toEqual({ kind: 'success' })
       // The Host already holds the message, so a receipt lost afterwards changes nothing.
       receipt.reject(new Error('connection closed after the Host accepted the prompt'))
       await new Promise(resolve => setTimeout(resolve, 0))
+      expect(handoff).toHaveBeenCalledOnce()
+    } finally {
+      b.restore()
+    }
+    await b.runtime.dispose()
+  })
+
+  it('stops the composer while the echo is on screen and the Host withholds the receipt', async () => {
+    const b = await echoBench()
+    const receipt = Promise.withResolvers<RemoteResult<{ accepted: true }>>()
+    b.prompt.mockImplementationOnce(() => receipt.promise)
+    try {
+      b.shell.setDraft('回执迟到')
+      b.shell.submit()
+      await b.begun
+      await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
+      // The regression: the echo is in the conversation, so the send button must
+      // not spin while the prompt receipt is still open.
+      expect(b.shell.snapshot).toMatchObject({ phase: 'plain', draft: '' })
+      receipt.reject(new Error('connection closed before the Host answered'))
+      // A late failure still returns the exact draft to the composer.
+      await vi.waitFor(() => { expect(b.shell.snapshot.draft).toBe('回执迟到') })
+      expect(b.abandon).toHaveBeenCalledOnce()
+    } finally {
+      b.restore()
+    }
+    await b.runtime.dispose()
+  })
+
+  it('accepts a second message while the first one still waits for its receipt', async () => {
+    const b = await echoBench()
+    const first = Promise.withResolvers<RemoteResult<{ accepted: true }>>()
+    b.prompt.mockImplementationOnce(() => first.promise)
+    try {
+      b.shell.setDraft('第一条')
+      b.shell.submit()
+      await b.begun
+      await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
+      expect(b.shell.snapshot.phase).toBe('plain')
+      b.shell.setDraft('第二条')
+      b.shell.submit()
+      await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledTimes(2) })
+      expect(b.prompt.mock.calls[1]?.[0]).toEqual([{ type: 'text', text: '第二条' }])
+      // The withheld receipt of the first message fails after the second one is
+      // already in the Session: only the failed message returns.
+      first.reject(new Error('lost'))
+      await vi.waitFor(() => { expect(b.shell.snapshot.draft).toBe('第一条') })
+      expect(b.shell.snapshot.phase).toBe('plain')
     } finally {
       b.restore()
     }

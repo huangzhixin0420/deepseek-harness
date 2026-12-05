@@ -24,7 +24,7 @@ A prompt that is rejected, throws, or is abandoned before acceptance retires its
 
 ### Keep the committed draft persisted until acceptance
 
-The composer commits at the gesture: the editor, occurrence table, undo history, and attachment rail clear immediately, while the editor stays read-only and Send shows progress for the one in-flight message. `SessionInputShell` keeps the committed draft as the persisted draft until acceptance, so a reload before the Host answers restores its text, reference chips, and quotes. Browser-owned attachments do not cross a reload: their blob previews and draft-local ids live only in the page, so an unaccepted reload restores the draft without those images or files. Acceptance clears the persisted copy with the visible editor; rejection restores the attempt's exact text, chips, quotes, and attachment ids to the composer and rail, then cuts history so the restoration is the baseline rather than an undo step.
+The composer commits at the gesture: the editor, occurrence table, undo history, and attachment rail clear immediately. Sending ends where the echo begins, not where the Host answers: `SessionInputShell` renders the composer read-only and Send as progress only until the Session publishes the submission echo that owns the draft, then returns the composer to plain at once so the next message can be started while admission is still in flight. The persisted draft still follows the message until acceptance, so a reload before the Host answers restores its text, reference chips, and quotes. Browser-owned attachments do not cross a reload: their blob previews and draft-local ids live only in the page, so an unaccepted reload restores the draft without those images or files. Acceptance clears the persisted copy with the visible editor. A rejected or failed message restores the attempt's exact text, chips, quotes, and attachment ids to the composer and rail, then cuts history so the restoration is the baseline rather than an undo step; a failure that arrives after the composer moved on places that restored content ahead of whatever was typed since, keeping both.
 
 ### Share one Agent preparation per cold Session
 
@@ -38,13 +38,15 @@ A read-only Follow opening starts no Agent. A failed activation is contained and
 
 `packages/api/session-controller/tests/session-warm-selection.host.spec.ts` pins the read-only opening that starts no Agent and the activating opening that reuses its own cut; the explicit receipt without a second read; joining an in-flight preparation from a later prompt; one resume across concurrent cold prompts; the live Session that never resumes; cancellation checked before the receipt; a contained failure that retries on the next prompt; and teardown waiting for preparation.
 
-`packages/client/ui-conversation/tests/` pins the send-time commit, the restored draft and image rail after failure, and the persisted draft that survives rejection but clears on acceptance.
+`packages/client/ui-conversation/tests/` pins the send-time commit, the composer handoff when the echo is published (the send button leaves its progress state before the prompt is even called, let alone accepted), consecutive sends overlapping while the Host withholds a receipt, the restored draft, reference chips, and image rail after a late failure, and the persisted draft that survives rejection but clears on acceptance.
 
 Client send-path samples measured the prompt RPC at 51.6 ms, echo visibility at 43.9 ms, and draft clear at 51.7 ms. An isolated large-history cold resolve measured 275.9 ms, and the prompt resolveAgent after that preparation measured 0.02 ms. These are different measurement planes — an RPC round-trip, a client-visible frame, and an isolated Host path — and cannot be subtracted from one another.
 
 ## Alternatives considered
 
 **Keep the echo and draft gated on Host acceptance.** Rejected: the measured ~50 ms admission window is exactly the perceived hang, and it returns for every default send.
+
+**Keep the composer read-only and Send in progress for the whole admission.** Rejected: it decouples the composer from what the conversation already shows. Once the echo owns the draft the message is out of the composer's hands, and a receipt the Host withholds (a stalled connection, a slow admission) would leave a sent message beside a spinning button that no evidence can stop without a timeout. Sending therefore ends at the handoff, while acceptance and its rollback stay in the background.
 
 **Start activation from every Follow opening.** Rejected: a read-only browse would resolve an Agent it never asked for. Activation stays explicit (`activate: true` or `session/activate`), while the opening still donates its cut when asked.
 
@@ -58,4 +60,4 @@ Client send-path samples measured the prompt RPC at 51.6 ms, echo visibility at 
 
 The send gesture paints its message and clears the composer immediately, and the first send no longer pays a cold Agent resolve that an explicit activation already started. Late failures converge on what the Host actually holds instead of retracting admitted sends, and a reload before acceptance keeps the composed text and references.
 
-The trade-off is visible in the failure paths: an echo can appear before the Host answers, so every pre-acceptance failure restores the exact draft and attachments; host-held identities are bounded at 64; the persisted draft follows the message until acceptance rather than the editor; and browser attachments remain a reload boundary. A read-only opening still starts no Agent, so a cold Session whose UI never requests activation pays its resume on the first prompt.
+The trade-off is visible in the failure paths: an echo can appear before the Host answers, so every pre-acceptance failure restores the exact draft and attachments — ahead of anything typed since the send, because the composer is free again as soon as the echo owns the draft; host-held identities are bounded at 64; the persisted draft follows the oldest unsettled message until its acceptance rather than the editor; and browser attachments remain a reload boundary. A read-only opening still starts no Agent, so a cold Session whose UI never requests activation pays its resume on the first prompt.

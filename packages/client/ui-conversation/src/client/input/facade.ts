@@ -26,7 +26,7 @@ import type {
 import type { InputSubmitMode, MessageSubmission, MessageSubmissionState } from '../contract/composer-submission.ts'
 import { serializeDraftPrompt } from './prompt.ts'
 import { SubmitMachine } from './machine.ts'
-import { resolveDraftInput, snapshotDraft } from '../draft.ts'
+import { isEmptyDraft, mergeOutgoingDraft, resolveDraftInput, snapshotDraft } from '../draft.ts'
 import { DraftEditorRuntime } from './editor/runtime.ts'
 import type { EditorProjection } from './editor/projection.ts'
 
@@ -60,16 +60,17 @@ export interface SessionInputDeps {
   steerQueue?: (() => void) | undefined
   /**
    * The plain-message sink (send choreography / materialize fork — the hub owns it).
-   * `accept` settles the message as accepted at once; the sink calls it when
-   * the Host's acceptance is known before the returned outcome, so the editor
-   * shrinks before the message's echo renders.
+   * `handoff` releases the composer the moment the Session publishes the
+   * submission echo that owns the draft, so a sent message never keeps the
+   * send button waiting for the Host's acceptance; the returned outcome still
+   * owns acceptance and restores the draft on any pre-acceptance failure.
    */
   defaultSink(
     text: string,
     attachmentIds: readonly DraftAttachmentId[],
     mode: InputSubmitMode,
     signal: AbortSignal,
-    accept: () => void,
+    handoff: () => void,
   ): Promise<SubmitOutcome>
   /** Live Session and composer-block policy for transcript insertion. */
   quoteInsertionAllowed?: () => boolean
@@ -172,14 +173,15 @@ export class SessionInputShell implements SessionInput {
   private lastPublishedDraft: DraftSnapshot | undefined
   private draftSnapshotCache: { revision: number; value: DraftSnapshot } | undefined
   private attachmentIds: readonly DraftAttachmentId[] = []
-  /** Attachment ids a message in flight already took from the rail; failure restores them. */
-  private sendingAttachmentIds: readonly DraftAttachmentId[] = []
   /**
-   * Draft committed by a message in flight. It stays the persisted draft until
-   * the Host accepts the message, so a reload before acceptance restores it;
-   * acceptance clears it with the visible editor, failure restores both.
+   * Messages the Session echo (or, before it is published, the send gesture)
+   * already took from the composer, oldest first. The oldest one is the
+   * persisted draft, so a reload before the Host accepts restores it; its
+   * attachments leave the rail with it and a failure restores both. Several
+   * can be outstanding: the composer is ready again as soon as an echo owns a
+   * draft, so consecutive sends overlap while the Host admits them.
    */
-  private submittedDraft: DraftSnapshot | undefined
+  private pendingSends: readonly { readonly attempt: SubmitAttempt; readonly draft: DraftSnapshot }[] = []
   private disposed = false
   /** Conversation store writer for the current semantic document. */
   private persistDraft: ((draft: DraftSnapshot) => void) | undefined
@@ -307,13 +309,18 @@ export class SessionInputShell implements SessionInput {
     return value
   }
 
-  /** Persist the latest document — or the in-flight committed draft — without changing the editor. */
+  /** Persist the latest document — or the oldest committed message's draft — without changing the editor. */
   persistCurrentDraft(): void {
     const writer = this.persistDraft
     if (writer === undefined) return
-    const draft = this.submittedDraft ?? this.draftSnapshot
+    const draft = this.pendingSendDraft ?? this.draftSnapshot
     this.lastPublishedDraft = draft
     writer(draft)
+  }
+
+  /** Semantic draft of the oldest message the Host has not settled yet, if any. */
+  private get pendingSendDraft(): DraftSnapshot | undefined {
+    return this.pendingSends[0]?.draft
   }
 
   /**
@@ -619,9 +626,12 @@ export class SessionInputShell implements SessionInput {
    */
   dispose(): readonly DraftAttachmentId[] {
     if (this.disposed) return []
-    // A message still admitting its prompt owns its attachments; the disposed
-    // shell cannot restore the draft, so hand them to the scope disposer.
-    const retained = [...this.attachmentIds, ...this.sendingAttachmentIds]
+    // Every message still admitting its prompt owns its attachments; the
+    // disposed shell cannot restore the draft, so hand them to the scope disposer.
+    const retained = [...new Set([
+      ...this.attachmentIds,
+      ...this.pendingSends.flatMap(pending => pending.attempt.attachmentIds),
+    ])]
     this.disposed = true
     this.cancelCommandRestore()
     this.dispatchRun(({ type: 'release' }))
@@ -750,10 +760,9 @@ export class SessionInputShell implements SessionInput {
     this.notifySubmission(attempt.submission)
     const { occurrences, quotes, attachmentIds } = attempt
     // The committed draft leaves the composer with its attachments; the
-    // persisted draft keeps it until acceptance, and a failed settlement
+    // persisted draft keeps it until settlement, and a failed settlement
     // restores both onto the composer and rail from the attempt.
-    this.submittedDraft = snapshotDraft(draft, occurrences, undefined, quotes)
-    this.sendingAttachmentIds = attachmentIds
+    this.pendingSends = [...this.pendingSends, { attempt, draft: snapshotDraft(draft, occurrences, undefined, quotes) }]
     if (attachmentIds.length > 0) {
       const sent = new Set(attachmentIds)
       this.attachmentIds = this.attachmentIds.filter(id => !sent.has(id))
@@ -769,7 +778,9 @@ export class SessionInputShell implements SessionInput {
         this.settleSink(attempt, Promise.resolve({ kind: 'success' }))
         return
       }
-      this.settleSink(attempt, this.deps.defaultSink(text, attachmentIds, mode, attempt.signal, () => { this.acceptSink(attempt) }))
+      this.settleSink(attempt, this.deps.defaultSink(
+        text, attachmentIds, mode, attempt.signal, () => { this.handoffSink(attempt) },
+      ))
     }
     if (!(prompt instanceof Promise)) { send(prompt); return }
     void prompt.then(send, (error: unknown) => { this.failSink(attempt, error) })
@@ -783,8 +794,8 @@ export class SessionInputShell implements SessionInput {
   /**
    * Settle the message being sent. The committed draft and its attachments
    * already left the composer at send time; ConversationController releases the
-   * attachments when the message's echo retires, and any other outcome
-   * restores draft and attachments from the attempt for correction.
+   * attachments when the message's echo retires, and a refused or failed
+   * message restores draft and attachments from the attempt for correction.
    */
   private settleSink(
     attempt: SubmitAttempt,
@@ -796,31 +807,45 @@ export class SessionInputShell implements SessionInput {
     )
   }
 
-  /** Settle the message being sent as accepted when the sink learns the Host's acceptance before its outcome. */
-  private acceptSink(attempt: SubmitAttempt): void {
-    if (this.dead(attempt) || this.core.sendingAttempt !== attempt) return
-    this.applySinkOutcome(attempt, { kind: 'success' })
+  /**
+   * The sink published the Session echo that owns this attempt's draft: the
+   * message is out of the composer's hands, so the frozen slot opens at once
+   * instead of waiting for the Host's acceptance. The persisted draft still
+   * follows the attempt until its settlement, so a reload before acceptance
+   * restores it.
+   */
+  private handoffSink(attempt: SubmitAttempt): void {
+    if (this.dead(attempt) || !this.core.owns(attempt)) return
+    this.dispatchRun(({ type: 'echo-published', attempt }))
   }
 
   private applySinkOutcome(attempt: SubmitAttempt, outcome: SubmitOutcome): void {
-    const accepted = outcome.kind === 'success'
-    if (this.sendingAttachmentIds === attempt.attachmentIds) this.sendingAttachmentIds = []
-    // Acceptance retires the persisted copy together with the visible draft.
-    if (accepted) this.submittedDraft = undefined
-    this.dispatchRun(({ type: 'sink-settled', attempt, ok: accepted, outcome }))
+    // Acceptance retires the persisted copy together with the visible draft; a
+    // failure restores both through the machine's restore-draft effect.
+    this.pendingSends = this.pendingSends.filter(pending => pending.attempt !== attempt)
+    this.dispatchRun(({ type: 'sink-settled', attempt, ok: outcome.kind === 'success', outcome }))
   }
 
   /**
    * Execute the restore-draft effect: re-seat the failed message's exact text,
    * chips, quotes, and ordered attachment ids, then cut history so the
-   * restoration is the composer's baseline rather than an undo step.
+   * restoration is the composer's baseline rather than an undo step. Content
+   * typed after the send — another message already written, or the draft of a
+   * later send — is kept after the restored text.
    * @param attempt - the failed submission's frozen snapshot.
    */
   private restoreSubmittedAttempt(attempt: SubmitAttempt): void {
-    this.sendingAttachmentIds = []
-    this.submittedDraft = undefined
-    this.setDraft(snapshotDraft(attempt.draftSnapshot, attempt.occurrences, undefined, attempt.quotes))
-    this.attachmentIds = [...attempt.attachmentIds]
+    this.pendingSends = this.pendingSends.filter(pending => pending.attempt !== attempt)
+    const restored = snapshotDraft(attempt.draftSnapshot, attempt.occurrences, undefined, attempt.quotes)
+    if (attempt.attachmentIds.length > 0) {
+      const sent = new Set(attempt.attachmentIds)
+      this.attachmentIds = [...attempt.attachmentIds, ...this.attachmentIds.filter(id => !sent.has(id))]
+    }
+    const current = this.draftSnapshot
+    // An attachment-only message carries no text to place ahead of the newer
+    // draft, so only its attachments come back.
+    if (isEmptyDraft(current)) this.setDraft(restored)
+    else if (!isEmptyDraft(restored)) this.setDraft(mergeOutgoingDraft(restored, current))
     this.draftEditor.clearHistory()
   }
 
@@ -914,7 +939,7 @@ export class SessionInputShell implements SessionInput {
   private publish(): void {
     const next = this.compose()
     this.state.set(next)
-    const draft = this.submittedDraft ?? this.draftSnapshot
+    const draft = this.pendingSendDraft ?? this.draftSnapshot
     if (draft !== this.lastPublishedDraft) {
       this.lastPublishedDraft = draft
       this.persistDraft?.(draft)

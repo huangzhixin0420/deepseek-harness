@@ -160,7 +160,9 @@ export const InputBar = memo(function InputBar({
   // be disabled do lock it — there is no session to choose a model for.
   const modelSeatLocked = removed || inert || !live
   const machineBusy = input?.phase === 'adjudicating' || input?.phase === 'submitting' || input?.phase === 'sending'
-  // The message waits for the Host to accept it; Send shows progress instead of the arrow.
+  // The sent message waits for its echo to reach the Session; Send shows
+  // progress instead of the arrow only until that handover, never for the
+  // Host's acceptance of a message the conversation already shows.
   const sending = input?.phase === 'sending'
   // The no-workspace surface remains the resident DOM node but acts as the
   // existing picker trigger. Message controls stay locked until a Session

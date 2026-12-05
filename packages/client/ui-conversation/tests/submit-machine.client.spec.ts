@@ -102,6 +102,61 @@ describe('submit-machine: plain × enter', () => {
     expect(m.dispatch({ type: 'sink-settled', attempt: informed.attempt, ok: true })).toEqual([])
   })
 
+  it('opens the frozen slot when the echo takes the draft and still restores a late failure', () => {
+    const m = new SubmitMachine()
+    const attachments = [attachmentId('image-echo')]
+    const fx = m.dispatch({ type: 'enter', mode: 'queue', draft: 'early echo', occurrences: [], quotes: [], attachmentIds: attachments })
+    const sink = effectAt(fx, 1, 'default-sink')
+    expect(m.state.phase).toBe('sending')
+
+    // The Session published the echo that owns the draft: the composer is free
+    // again while the Host has not answered, so the next message may be sent.
+    expect(m.dispatch({ type: 'echo-published', attempt: sink.attempt })).toEqual([])
+    expect(m.state.phase).toBe('plain')
+    expect(m.owns(sink.attempt)).toBe(true)
+    const next = effectAt(m.dispatch({ type: 'enter', mode: 'queue', draft: 'second', occurrences: [], quotes: [], attachmentIds: [] }), 1, 'default-sink')
+    expect(next.attempt.seq).toBeGreaterThan(sink.attempt.seq)
+
+    // A failure that arrives after the handoff still restores that message.
+    expect(m.dispatch({ type: 'sink-settled', attempt: sink.attempt, ok: false, outcome: { kind: 'error', text: 'lost' } }))
+      .toEqual([
+        { type: 'restore-draft', attempt: sink.attempt },
+        { type: 'notice', level: 'error', text: 'lost' },
+      ])
+    expect(m.state.phase).toBe('sending')
+    expect(m.dispatch({ type: 'sink-settled', attempt: next.attempt, ok: true, outcome: { kind: 'success' } })).toEqual([])
+    expect(m.state.phase).toBe('plain')
+  })
+
+  it('settles a handed-off message once: a repeated settlement restores nothing', () => {
+    const m = new SubmitMachine()
+    const sink = effectAt(m.dispatch({ type: 'enter', mode: 'queue', draft: 'once', occurrences: [], quotes: [], attachmentIds: [] }), 1, 'default-sink')
+    m.dispatch({ type: 'echo-published', attempt: sink.attempt })
+    expect(m.dispatch({ type: 'sink-settled', attempt: sink.attempt, ok: true })).toEqual([])
+    expect(m.owns(sink.attempt)).toBe(false)
+    expect(m.dispatch({ type: 'sink-settled', attempt: sink.attempt, ok: false, message: 'late' })).toEqual([])
+  })
+
+  it('ignores an echo publication no attempt of this machine is waiting for', () => {
+    const m = new SubmitMachine()
+    const sink = effectAt(m.dispatch({ type: 'enter', mode: 'queue', draft: 'sent', occurrences: [], quotes: [], attachmentIds: [] }), 1, 'default-sink')
+    expect(m.dispatch({ type: 'echo-published', attempt: staleAttempt() })).toEqual([])
+    expect(m.state.phase).toBe('sending')
+    m.dispatch({ type: 'echo-published', attempt: sink.attempt })
+    expect(m.dispatch({ type: 'echo-published', attempt: sink.attempt })).toEqual([])
+    expect(m.state.phase).toBe('plain')
+  })
+
+  it('release aborts a handed-off message and forgets its draft ownership', () => {
+    const m = new SubmitMachine()
+    const sink = effectAt(m.dispatch({ type: 'enter', mode: 'queue', draft: 'teardown', occurrences: [], quotes: [], attachmentIds: [] }), 1, 'default-sink')
+    m.dispatch({ type: 'echo-published', attempt: sink.attempt })
+    expect(m.dispatch({ type: 'release' })).toEqual([])
+    expect(sink.attempt.signal.aborted).toBe(true)
+    expect(m.owns(sink.attempt)).toBe(false)
+    expect(m.state.phase).toBe('plain')
+  })
+
   it('sends an attachment-only draft as a message', () => {
     const m = new SubmitMachine()
     const attachmentIds = [attachmentId('image-only')]
