@@ -108,6 +108,8 @@ export class ApiSessionList {
         summary: false,
       },
       stateVersion: 1,
+      // Boot constant: neither the header nor any event reaches this unit.
+      windowRecovery: 'constant',
     })
   }
 

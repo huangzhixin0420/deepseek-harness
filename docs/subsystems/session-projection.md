@@ -246,7 +246,7 @@ Generated from source by `scripts/gen-cordis-catalog.ts` (verified fresh by `pnp
 
 ### `ctx.sessionProjectionCache` — `SessionProjectionCache`
 
-The persisted projection cache service. Opens the `session_projcache` domain at init, checkpoints live sessions on a throttled write-behind (count/interval triggers from Config) plus three mandatory points — session creation, `turn/end`, and session disposal (the live-to-cold moment) — and serves the cached rows for a session header. A cold owner that folded one session's complete stored log may also rewrite that record through `backfillPrepared`, which repairs a checkpoint that a leaner unit composition or an older unit `stateVersion` left unusable for tail restores. Every durable write is fail-soft: failures log a warning and the cache self-heals on the next write.
+The persisted projection cache service. Opens the `session_projcache` domain at init, checkpoints live sessions on a throttled write-behind (count/interval triggers from Config) plus three mandatory points — session creation, `turn/end`, and session disposal (the live-to-cold moment) — and serves the cached rows for a session header. Every durable write is fail-soft: failures log a warning and the cache self-heals on the next write.
 
 ```ts cordis-catalog
 /**
@@ -307,8 +307,10 @@ hydratePrepared( session: Session, events: readonly SessionEvent[], ): Projectio
  * registered units. Storing them repairs the one record defect a tail
  * restore cannot work around: a record written by a composition that
  * registered fewer units, or at an older unit `stateVersion`, leaves some
- * live unit without a row, `restoreFloor` answers `0`, and every window read
- * of that Session falls back to the complete log for good.
+ * live unit without a row and `restoreFloor` answers `0`. Until such a
+ * record is repaired, a window read publishes only the prefix-free keys it
+ * can prove and queues this backfill; afterwards the same window serves every
+ * key exactly.
  *
  * The write claims only a cut the caller can witness: the folded log must be
  * exactly the stored log (a balanced read's in-memory closers are not) and
@@ -335,12 +337,11 @@ backfillPrepared( session: Session, events: readonly SessionEvent[], evidence: P
  * ProjectionCheckpointRestore.floor}. That fold is sound only while every
  * live unit still has a version-matching row the log extends past, so the
  * floor is the registry's own `restoreFloor` answer: `0` means some live unit
- * must refold from the first event and the caller must fall back to a
- * complete read, while `undefined` means no live unit needs folding at all.
- * A lifecycle the cache never recorded has no rows, so it reads as that same
- * fall-back. The rows are the stored record's own tables, not a copy —
- * `restore` only reads them, and the caller must neither mutate nor retain
- * them.
+ * has no row to seed from, while `undefined` means no live unit needs
+ * folding at all. A lifecycle the cache never recorded has no rows, so it
+ * reads as that same `0`. The rows are the stored record's own tables, not a
+ * copy — the registry only reads them, and the caller must neither mutate nor
+ * retain them.
  * @param meta - the stored session header (identity witness).
  * @param inheritedEventCount - exact inherited prefix length of the stored log.
  * @returns the identity-matched rows and their restore floor.
@@ -527,6 +528,32 @@ viewCheckpoint( checkpoint: ProjectionCheckpoint, keys?: ProjectionKeySelection,
  *   folded without a live `Session`, so a write-back of them omits it.
  */
 restore( checkpoint: ProjectionCheckpoint, events: readonly SessionEvent[], baseSeq: SessionLogOffset, header: SessionHeader, inheritedEventCount: SessionLogOffset, ): { snapshot: ProjectionSnapshot; checkpoint: ProjectionCheckpoint }
+
+/**
+ * Restore a trailing window whose start the caller never decoded, publishing
+ * only the keys whose state is provably identical to a complete-log fold.
+ *
+ * A usable checkpoint row is the complete path's own seed, so its key is
+ * exact regardless of what the window covers. Without a usable row the unit
+ * must refold from `init`, which is exact only when the window reaches the
+ * first event (`baseSeq === 0`), when the unit declares
+ * {@link ProjectionWindowRecovery} `constant`, or when it declares
+ * `last-wins` AND the window itself contains at least one transition of that
+ * unit (the last one overwrites every prefix contribution). Every other key
+ * is omitted from the snapshot instead of publishing a state that may miss
+ * prefix contributions; the client treats a missing key as not-yet-known.
+ *
+ * The returned checkpoint covers exactly the published keys, so a caller
+ * that persists it never stores a window-derived state that omits the
+ * prefix.
+ * @param checkpoint - persisted rows for one session (possibly stale or empty).
+ * @param events - the stored events with `seq >= baseSeq`, in seq order.
+ * @param baseSeq - the seq `events` starts at.
+ * @param header - immutable metadata for the Session being restored.
+ * @param inheritedEventCount - exact fork-inherited prefix length.
+ * @returns exact window values at the supplied log end plus their refreshed rows.
+ */
+restoreWindow( checkpoint: ProjectionCheckpoint, events: readonly SessionEvent[], baseSeq: SessionLogOffset, header: SessionHeader, inheritedEventCount: SessionLogOffset, ): { snapshot: ProjectionSnapshot; checkpoint: ProjectionCheckpoint }
 
 /**
  * Restore an exact cut and install its states on the supplied prepared Session.

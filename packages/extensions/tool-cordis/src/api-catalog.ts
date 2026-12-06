@@ -3048,8 +3048,8 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'a complete opening snapshot followed by gap-free durable event frames and optional cursorless assistant-stream frames.',
       },
       {
-        signature: '@Remote(\'activate\') activate(request: SessionActivateRequest, signal: AbortSignal): Promise<SessionActivateValue>',
-        description: 'Start background activation of one cold Session after its opening snapshot.',
+        signature: '@Remote(\'activate\') async activate(request: SessionActivateRequest, signal: AbortSignal): Promise<SessionActivateValue>',
+        description: 'Start background activation of one cold Session after its opening snapshot.\n\nAn ordinary Session that is live or already preparing needs no second cut: the receipt only reports admission, so this entry point answers it directly instead of reading an observation the opening or an earlier call already handed to preparation. The caller\'s cancellation still wins over that receipt.',
         parameters: [{ name: 'request', description: 'durable address of the Session to activate.' }, { name: 'signal', description: 'cancellation for the opening observation read.' }],
         returns: 'the admission receipt, returned without waiting for Agent preparation.',
       },
@@ -3176,12 +3176,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: 'backfillPrepared( session: Session, events: readonly SessionEvent[], evidence: PreparedBackfillEvidence, ): void',
-        description: 'Durably backfill one prepared Session\'s checkpoint from its complete-log fold.\n\nA complete cold fold starts at the Session\'s first event, so the rows it checkpoints equal what the live write-behind would store for the same registered units. Storing them repairs the one record defect a tail restore cannot work around: a record written by a composition that registered fewer units, or at an older unit `stateVersion`, leaves some live unit without a row, `restoreFloor` answers `0`, and every window read of that Session falls back to the complete log for good.\n\nThe write claims only a cut the caller can witness: the folded log must be exactly the stored log (a balanced read\'s in-memory closers are not) and the projection cut must be that log\'s end. It replaces a record only for the lifecycle this Session proves (format generation, `createdAt`, `cwd`, `isSeeded`, and the inherited cut) and only while the record still cannot restore — a restorable record is left alone, since a rewrite would drop the rows of units this process does not register. Like every cache write, this one is fail-soft and fire-and-forget: a lost write costs a longer replay and self-heals on the next write.',
+        description: 'Durably backfill one prepared Session\'s checkpoint from its complete-log fold.\n\nA complete cold fold starts at the Session\'s first event, so the rows it checkpoints equal what the live write-behind would store for the same registered units. Storing them repairs the one record defect a tail restore cannot work around: a record written by a composition that registered fewer units, or at an older unit `stateVersion`, leaves some live unit without a row and `restoreFloor` answers `0`. Until such a record is repaired, a window read publishes only the prefix-free keys it can prove and queues this backfill; afterwards the same window serves every key exactly.\n\nThe write claims only a cut the caller can witness: the folded log must be exactly the stored log (a balanced read\'s in-memory closers are not) and the projection cut must be that log\'s end. It replaces a record only for the lifecycle this Session proves (format generation, `createdAt`, `cwd`, `isSeeded`, and the inherited cut) and only while the record still cannot restore — a restorable record is left alone, since a rewrite would drop the rows of units this process does not register. Like every cache write, this one is fail-soft and fire-and-forget: a lost write costs a longer replay and self-heals on the next write.',
         parameters: [{ name: 'session', description: 'exact prepared Session whose stored log the fold read completely.' }, { name: 'events', description: 'the complete log that fold read, stored events only.' }, { name: 'evidence', description: 'the fold\'s projection cut and the folded log\'s stored event count.' }],
       },
       {
         signature: 'checkpointForRestore( meta: SessionHeader, inheritedEventCount: SessionLogOffset, ): ProjectionCheckpointRestore',
-        description: 'The identity-matched rows a cold tail restore may seed from, plus the seq that restore may start at.\n\nThe caller holds a stored header and its exact inherited cut but no decoded log prefix: it reads one stored-log suffix from persistence and folds it with `sessionProjections.restore` from ProjectionCheckpointRestore.floor. That fold is sound only while every live unit still has a version-matching row the log extends past, so the floor is the registry\'s own `restoreFloor` answer: `0` means some live unit must refold from the first event and the caller must fall back to a complete read, while `undefined` means no live unit needs folding at all. A lifecycle the cache never recorded has no rows, so it reads as that same fall-back. The rows are the stored record\'s own tables, not a copy — `restore` only reads them, and the caller must neither mutate nor retain them.',
+        description: 'The identity-matched rows a cold tail restore may seed from, plus the seq that restore may start at.\n\nThe caller holds a stored header and its exact inherited cut but no decoded log prefix: it reads one stored-log suffix from persistence and folds it with `sessionProjections.restore` from ProjectionCheckpointRestore.floor. That fold is sound only while every live unit still has a version-matching row the log extends past, so the floor is the registry\'s own `restoreFloor` answer: `0` means some live unit has no row to seed from, while `undefined` means no live unit needs folding at all. A lifecycle the cache never recorded has no rows, so it reads as that same `0`. The rows are the stored record\'s own tables, not a copy — the registry only reads them, and the caller must neither mutate nor retain them.',
         parameters: [{ name: 'meta', description: 'the stored session header (identity witness).' }, { name: 'inheritedEventCount', description: 'exact inherited prefix length of the stored log.' }],
         returns: 'the identity-matched rows and their restore floor.',
       },
@@ -3263,6 +3263,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Cold read: fold every persisted unit over a stored log suffix, seeding each from its checkpoint row when usable — the one read recipe (cached state + forward tail replay + `view`) applied without a live `Session`. Call with the stored events at or past `restoreFloor(checkpoint)` (a `SessionHandle.read` slice) and that same floor as `baseSeq`; the floor\'s one-below anchor makes the supplied end honest, so a shrunk log is detected here. A row is usable iff its `ver` matches the live unit\'s `stateVersion`, it does not predate `baseSeq` (`seq >= baseSeq - 1`), and it does not claim events past the supplied end (`seq <= endSeq`); an unusable row is discarded and its key refolds from `init` — which is only sound over the full log, so a discarded row with `baseSeq > 0` throws (the caller re-reads from seq 0, e.g. after a crash-repair truncation shrank the log below a row\'s watermark).',
         parameters: [{ name: 'checkpoint', description: 'persisted rows for one session (possibly stale or empty).' }, { name: 'events', description: 'the stored events with `seq >= baseSeq`, in seq order.' }, { name: 'baseSeq', description: 'the seq `events` starts at (its first event\'s seq when non-empty).' }, { name: 'header', description: 'immutable metadata for the Session being restored.' }, { name: 'inheritedEventCount', description: 'exact fork-inherited prefix length supplied to unit initialization.' }],
         returns: 'the snapshot cut at the supplied log end (`asOfSeq` is the last supplied event\'s seq, `baseSeq - 1` for an empty tail) plus the refreshed checkpoint rows at that cut, ready for a durable write-back. The rows cover live units only: a released unit has no cell for a log folded without a live `Session`, so a write-back of them omits it.',
+      },
+      {
+        signature: 'restoreWindow( checkpoint: ProjectionCheckpoint, events: readonly SessionEvent[], baseSeq: SessionLogOffset, header: SessionHeader, inheritedEventCount: SessionLogOffset, ): { snapshot: ProjectionSnapshot; checkpoint: ProjectionCheckpoint }',
+        description: 'Restore a trailing window whose start the caller never decoded, publishing only the keys whose state is provably identical to a complete-log fold.\n\nA usable checkpoint row is the complete path\'s own seed, so its key is exact regardless of what the window covers. Without a usable row the unit must refold from `init`, which is exact only when the window reaches the first event (`baseSeq === 0`), when the unit declares ProjectionWindowRecovery `constant`, or when it declares `last-wins` AND the window itself contains at least one transition of that unit (the last one overwrites every prefix contribution). Every other key is omitted from the snapshot instead of publishing a state that may miss prefix contributions; the client treats a missing key as not-yet-known.\n\nThe returned checkpoint covers exactly the published keys, so a caller that persists it never stores a window-derived state that omits the prefix.',
+        parameters: [{ name: 'checkpoint', description: 'persisted rows for one session (possibly stale or empty).' }, { name: 'events', description: 'the stored events with `seq >= baseSeq`, in seq order.' }, { name: 'baseSeq', description: 'the seq `events` starts at.' }, { name: 'header', description: 'immutable metadata for the Session being restored.' }, { name: 'inheritedEventCount', description: 'exact fork-inherited prefix length.' }],
+        returns: 'exact window values at the supplied log end plus their refreshed rows.',
       },
       {
         signature: 'hydrate( session: Session, checkpoint: ProjectionCheckpoint, events: readonly SessionEvent[], baseSeq: SessionLogOffset, ): ProjectionSnapshot',
@@ -5478,6 +5484,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     summary: 'Restore a reminder\'s Session through its embedding\'s owning controller.',
     description: 'Restore a reminder\'s Session through its embedding\'s owning controller. Call next() to use the Web Session controller.',
     parameters: [{ name: 'sessionId', description: 'Original Session receiving the reminder.' }],
+  },
+  {
+    name: 'session-query/checkpoint-trained',
+    mode: 'emit',
+    signature: '\'session-query/checkpoint-trained\'(value: { readonly sessionId: SessionId readonly projections: ProjectionSnapshot }): void',
+    summary: 'A window-only cold read finished the complete read that wrote the Session\'s missing projection checkpoint.',
+    description: 'A window-only cold read finished the complete read that wrote the Session\'s missing projection checkpoint.\n\nConsumers that opened the Session before the checkpoint existed hold a window baseline carrying only the keys a prefix-free fold could prove. This event hands them the now-complete cut so they can republish the remaining keys; a live Session\'s own projection frames still win on every key they advanced past this cut.',
+    parameters: [{ name: 'value', description: 'the trained Session and its complete projection baseline.' }],
   },
   {
     name: 'session-telemetry/record',
@@ -8245,7 +8259,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ProjectionDefinition',
-    declaration: 'export interface ProjectionDefinition<K extends string, S> {\n    key: K;\n    stateSchema: ZodType<S>;\n    init(header: SessionHeader, inheritedEventCount: SessionLogOffset): NoInfer<S>;\n    apply(state: NoInfer<S>, event: SessionEvent): NoInfer<S>;\n    wire?: K extends keyof SessionProjectionMap ? {\n        viewSchema: ZodType<SessionProjectionViewValue<SessionProjectionMap[K]>>;\n        view(state: NoInfer<S>): SessionProjectionViewValue<SessionProjectionMap[K]>;\n        summary?: boolean;\n    } : never;\n    stateVersion: number;\n}',
+    declaration: 'export interface ProjectionDefinition<K extends string, S> {\n    key: K;\n    stateSchema: ZodType<S>;\n    init(header: SessionHeader, inheritedEventCount: SessionLogOffset): NoInfer<S>;\n    apply(state: NoInfer<S>, event: SessionEvent): NoInfer<S>;\n    wire?: K extends keyof SessionProjectionMap ? {\n        viewSchema: ZodType<SessionProjectionViewValue<SessionProjectionMap[K]>>;\n        view(state: NoInfer<S>): SessionProjectionViewValue<SessionProjectionMap[K]>;\n        summary?: boolean;\n    } : never;\n    stateVersion: number;\n    windowRecovery?: ProjectionWindowRecovery;\n}',
   },
   {
     name: 'ProjectionEventChangeListener',
@@ -8262,6 +8276,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ProjectionSnapshot',
     declaration: 'export interface ProjectionSnapshot {\n    asOfSeq: SessionSeqCursor;\n    values: Partial<SessionProjectionMap>;\n}',
+  },
+  {
+    name: 'ProjectionWindowRecovery',
+    declaration: 'export type ProjectionWindowRecovery = \'constant\' | \'last-wins\';',
   },
   {
     name: 'PromptAssembly',

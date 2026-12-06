@@ -2,7 +2,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Agent, Inbox, InboxState } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it } from 'vitest'
 import { SessionControlController } from '../src/control.ts'
 import type { SessionControlFrame } from '../src/types.ts'
@@ -210,5 +210,28 @@ describe('Session control Inbox projection', () => {
       if (next.value.type === 'projection' && next.value.changes.some(change => change.key === 'inbox')) values.push(inboxValue(next.value))
     }
     expect(values).toMatchObject([{ 'next-turn': [{ id: first.id }] }, { 'next-turn': [{ id: first.id }, { id: second.id }] }])
+  })
+})
+
+describe('Session control trained-baseline republish', () => {
+  it('republishes a trained cold-open baseline as one projection frame the open consumer can merge', async () => {
+    const { ctx, control } = await harness()
+    const abort = new AbortController()
+    const iterator = control.control(abort.signal)[Symbol.asyncIterator]()
+    await iterator.next()
+
+    ctx.emit('session-query/checkpoint-trained', {
+      sessionId: SessionId('cold-open-session'),
+      projections: { asOfSeq: SessionSeq(41), values: { title: 'trained title' } },
+    })
+
+    const frame = await iterator.next()
+    expect(frame.value).toEqual({
+      type: 'projection',
+      sessionId: 'cold-open-session',
+      seq: 41,
+      changes: [{ key: 'title', val: 'trained title' }],
+    })
+    abort.abort()
   })
 })

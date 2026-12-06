@@ -260,6 +260,7 @@ export const EVENT_SCOPE_PAGE: Record<string, string> = {
   'mcp-manager': 'mcp.md',
   'permission-presets': 'permission-presets.md',
   'session': 'session.md',
+  'session-query': 'session-query.md',
   'settings': 'settings.md',
   'skills': 'skills.md',
   'subagent': 'subagent.md',

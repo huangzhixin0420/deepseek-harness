@@ -1067,11 +1067,17 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
 
 /**
  * Start background activation of one cold Session after its opening snapshot.
+ *
+ * An ordinary Session that is live or already preparing needs no second cut:
+ * the receipt only reports admission, so this entry point answers it directly
+ * instead of reading an observation the opening or an earlier call already
+ * handed to preparation. The caller's cancellation still wins over that
+ * receipt.
  * @param request - durable address of the Session to activate.
  * @param signal - cancellation for the opening observation read.
  * @returns the admission receipt, returned without waiting for Agent preparation.
  */
-@Remote('activate') activate(request: SessionActivateRequest, signal: AbortSignal): Promise<SessionActivateValue>
+@Remote('activate') async activate(request: SessionActivateRequest, signal: AbortSignal): Promise<SessionActivateValue>
 
 /**
  * Read exact projections, returning cached hints only when migration is required.

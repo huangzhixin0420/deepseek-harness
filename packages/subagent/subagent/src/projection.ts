@@ -181,4 +181,6 @@ export const subagentIdentityProjectionDefinition = {
   // Bumped when the identity gained its `seq` field: an older checkpoint row
   // would replay into a value the schema rejects, so it must refold instead.
   stateVersion: 2,
+  // One last-wins slot replaced whole by the newest descriptor payload.
+  windowRecovery: 'last-wins',
 } satisfies ProjectionDefinition<'subagent', IdentityState>

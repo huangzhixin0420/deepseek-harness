@@ -14,6 +14,26 @@ export const SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE = 5
 /** Default trailing-event budget a cold first-screen observation reads instead of the complete log. */
 export const SESSION_QUERY_DEFAULT_WINDOW_EVENTS = 500
 
+/**
+ * How long after a window read a following complete read yields the loop, so
+ * the opening frame the window just produced reaches the client before the
+ * complete reads that activation and the Session list start right behind it.
+ */
+export const SESSION_QUERY_OPENING_YIELD_MS = 300
+
+/** Window after a window read within which a complete read still yields the opening. */
+export const SESSION_QUERY_OPENING_YIELD_WINDOW_MS = 2_000
+
+/**
+ * Delay before a window-only cold read trains the projection checkpoint it
+ * found missing. The first screen, activation, and their complete reads all
+ * run first: a training fold is synchronous CPU on the Host loop, so starting
+ * it under the opening would delay the very snapshot it exists to complete.
+ */
+export const SESSION_QUERY_WINDOW_TRAINING_DELAY_MS = 4_000
+
+
+
 /** Backend-independent configuration inherited by every session-query implementation. */
 export interface Config {
   /** Maximum accepted raw read context on either side. Defaults to 50. */

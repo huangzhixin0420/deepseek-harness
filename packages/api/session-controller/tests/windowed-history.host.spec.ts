@@ -286,7 +286,7 @@ describe('windowed first screen', () => {
     expect(page.records.every(record => record.type === 'event')).toBe(true)
   })
 
-  it('falls back to the complete read when the checkpoint cannot seed the fold', async () => {
+  it('serves a window with only prefix-free projections when the checkpoint cannot seed the fold', async () => {
     const { ctx, header, checkpointForRestore } = await fixture(300)
     checkpointForRestore.mockReturnValue({
       rows: {},
@@ -303,10 +303,11 @@ describe('windowed first screen', () => {
     const first = await stream.next()
     if (first.done === true) throw new Error('follow ended before its opening snapshot')
     const opening = first.value as Extract<SessionFollowFrame, { type: 'snapshot' }>
-    await stream.return?.(undefined)
+    await stream.return?.()
 
-    expect(prepare).toHaveBeenCalledOnce()
+    // No complete read on the opening path, and no projection the window cannot prove.
+    expect(prepare).not.toHaveBeenCalled()
     expect(opening.records.length).toBeGreaterThan(0)
-    expect(opening.projections.asOfSeq).toBe(SessionSeq(899))
+    expect(opening.projections).toEqual({ asOfSeq: SessionSeq(899), values: {} })
   })
 })

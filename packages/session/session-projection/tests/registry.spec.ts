@@ -1053,3 +1053,96 @@ describe('SessionProjectionRegistry drive', () => {
     ])
   })
 })
+
+describe('SessionProjectionRegistry trailing-window restore', () => {
+  /** Whole-value unit that opts into prefix-free window recovery. */
+  const lastWinsMarks = () =>
+    ({ ...marksUnit(), windowRecovery: 'last-wins' as const })
+
+  /** Boot-constant unit: neither the header nor any event reaches its state. */
+  const constantMarks = () =>
+    ({
+      ...marksUnit(),
+      init: () => ({ marks: ['constant'] }),
+      apply: (state: MarksState) => state,
+      windowRecovery: 'constant' as const,
+    })
+
+  const markEvent = (seq: number, marks: string[]): SessionEvent =>
+    ({ type: 'test/mark', seq: SessionSeq(seq), time: seq, data: { marks } })
+  const boundaryEvent = (seq: number): SessionEvent =>
+    ({ type: 'turn/start', seq: SessionSeq(seq), time: seq, data: { turn: 1 } })
+
+  it('republishes exactly what a complete fold serves when the window rewrote the whole slot', async () => {
+    const { ctx } = await harness()
+    await ctx.sessionProjections.register(lastWinsMarks())
+    const log: SessionEvent[] = [
+      markEvent(0, ['prefix']),
+      boundaryEvent(1),
+      markEvent(2, ['window-a']),
+      boundaryEvent(3),
+      markEvent(4, ['window-b']),
+    ]
+    const complete = ctx.sessionProjections.restore({}, log, SessionLogOffset(0), RESTORE_HEADER, SessionLogOffset(0))
+    const windowed = ctx.sessionProjections.restoreWindow(
+      {}, log.slice(3), SessionLogOffset(3), RESTORE_HEADER, SessionLogOffset(0),
+    )
+    expect(windowed.snapshot).toEqual(complete.snapshot)
+    expect(windowed.snapshot.values).toEqual({ 'test/marks': { marks: ['window-b'] } })
+  })
+
+  it('omits a last-wins unit the window never touched, because its prefix may carry the state', async () => {
+    const { ctx } = await harness()
+    await ctx.sessionProjections.register(lastWinsMarks())
+    const log: SessionEvent[] = [markEvent(0, ['prefix']), boundaryEvent(1), boundaryEvent(2)]
+    const windowed = ctx.sessionProjections.restoreWindow(
+      {}, log.slice(1), SessionLogOffset(1), RESTORE_HEADER, SessionLogOffset(0),
+    )
+    expect(windowed.snapshot).toEqual({ asOfSeq: 2, values: {} })
+    expect(windowed.checkpoint).toEqual({})
+    const complete = ctx.sessionProjections.restore({}, log, SessionLogOffset(0), RESTORE_HEADER, SessionLogOffset(0))
+    expect(complete.snapshot.values).toEqual({ 'test/marks': { marks: ['prefix'] } })
+  })
+
+  it('omits an undeclared unit but serves a constant one over the same window', async () => {
+    const undeclared = await harness()
+    await undeclared.ctx.sessionProjections.register(marksUnit())
+    const log: SessionEvent[] = [markEvent(0, ['prefix']), boundaryEvent(1), boundaryEvent(2)]
+    expect(undeclared.ctx.sessionProjections.restoreWindow(
+      {}, log.slice(1), SessionLogOffset(1), RESTORE_HEADER, SessionLogOffset(0),
+    ).snapshot).toEqual({ asOfSeq: 2, values: {} })
+
+    const constant = await harness()
+    await constant.ctx.sessionProjections.register(constantMarks())
+    expect(constant.ctx.sessionProjections.restoreWindow(
+      {}, log.slice(1), SessionLogOffset(1), RESTORE_HEADER, SessionLogOffset(0),
+    ).snapshot).toEqual({ asOfSeq: 2, values: { 'test/marks': { marks: ['constant'] } } })
+  })
+
+  it('serves the complete state when the window reaches the first event, declared or not', async () => {
+    const { ctx } = await harness()
+    await ctx.sessionProjections.register(marksUnit())
+    const log: SessionEvent[] = [markEvent(0, ['a']), boundaryEvent(1), markEvent(2, ['b'])]
+    const complete = ctx.sessionProjections.restore({}, log, SessionLogOffset(0), RESTORE_HEADER, SessionLogOffset(0))
+    const windowed = ctx.sessionProjections.restoreWindow({}, log, SessionLogOffset(0), RESTORE_HEADER, SessionLogOffset(0))
+    expect(windowed.snapshot).toEqual(complete.snapshot)
+    expect(windowed.checkpoint).toEqual(complete.checkpoint)
+  })
+
+  it('seeds an undeclared unit from its usable checkpoint row and keeps the exact cut', async () => {
+    const { ctx } = await harness()
+    const count = await ctx.sessionProjections.register(countUnit())
+    await ctx.sessionProjections.register(marksUnit())
+    const log: SessionEvent[] = [markEvent(0, ['a']), boundaryEvent(1), markEvent(2, ['b']), boundaryEvent(3)]
+    const rows = ctx.sessionProjections.restore({}, log.slice(0, 2), SessionLogOffset(0), RESTORE_HEADER, SessionLogOffset(0)).checkpoint
+    expect(count.stateOf).toBeDefined()
+    const windowed = ctx.sessionProjections.restoreWindow(
+      rows, log.slice(2), SessionLogOffset(2), RESTORE_HEADER, SessionLogOffset(0),
+    )
+    // The marks row lands exactly at the window start and folds forward.
+    expect(windowed.snapshot.values).toEqual({ 'test/marks': { marks: ['b'] } })
+    expect(windowed.snapshot.asOfSeq).toBe(3)
+    // The count unit's own row IS usable, so it keeps folding from it.
+    expect(windowed.checkpoint['test/count']?.val).toBe(4)
+  })
+})

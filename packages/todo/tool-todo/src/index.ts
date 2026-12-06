@@ -132,6 +132,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     },
     wire: { viewSchema: todosProjectionSchema, view: state => state, summary: false },
     stateVersion: 2,
+    // One last-wins slot: the newest write replaces the list and a newer
+    // turn/start clears it, so a window carrying either transition is exact.
+    windowRecovery: 'last-wins',
   })
   ctx.tools.register(defineTool({
     name: 'todo_write',

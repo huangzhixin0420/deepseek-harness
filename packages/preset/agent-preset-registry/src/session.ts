@@ -43,4 +43,6 @@ export const agentPresetProjectionDefinition = {
     : state,
   wire: { viewSchema: agentPresetSchema, view: state => state },
   stateVersion: 1,
+  // One last-wins slot replaced whole by the newest selection payload.
+  windowRecovery: 'last-wins',
 } satisfies ProjectionDefinition<'agentPreset', string | null>

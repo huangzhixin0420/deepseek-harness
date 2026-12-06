@@ -278,6 +278,8 @@ export const titleProjectionDefinition = {
     viewSchema: titleViewSchema,
     view: state => state,
   },
+  // One last-wins slot replaced whole by the newest `session/title` payload.
+  windowRecovery: 'last-wins',
 } satisfies ProjectionDefinition<'title', string | null>
 
 /**

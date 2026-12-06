@@ -518,4 +518,36 @@ async readEvent(request: SessionEventReadRequest, signal?: AbortSignal): Promise
 Types: [Session](session.md) · [SessionId](core.md) · [SessionTitleSnapshot](session-title.md)
 
 Source: [`packages/session-query/session-query/src/index.ts`](../../packages/session-query/session-query/src/index.ts)
+
+<a id="session-query-events"></a>
+
+### `session-query/*` events
+
+<a id="session-querycheckpoint-trained--emit"></a>
+
+#### `session-query/checkpoint-trained` — emit
+
+A window-only cold read finished the complete read that wrote the Session's missing projection checkpoint.
+
+Consumers that opened the Session before the checkpoint existed hold a window baseline carrying only the keys a prefix-free fold could prove. This event hands them the now-complete cut so they can republish the remaining keys; a live Session's own projection frames still win on every key they advanced past this cut.
+
+```ts cordis-catalog
+/**
+ * A window-only cold read finished the complete read that wrote the
+ * Session's missing projection checkpoint.
+ *
+ * Consumers that opened the Session before the checkpoint existed hold a
+ * window baseline carrying only the keys a prefix-free fold could prove.
+ * This event hands them the now-complete cut so they can republish the
+ * remaining keys; a live Session's own projection frames still win on
+ * every key they advanced past this cut.
+ * @param value - the trained Session and its complete projection baseline.
+ * @mode emit
+ */
+'session-query/checkpoint-trained'(value: { readonly sessionId: SessionId readonly projections: ProjectionSnapshot }): void
+```
+
+Types: [ProjectionSnapshot](session-projection.md) · [SessionId](core.md)
+
+Source: [`packages/session-query/session-query/src/observation.ts`](../../packages/session-query/session-query/src/observation.ts)
 <!-- END GENERATED cordis-surface -->

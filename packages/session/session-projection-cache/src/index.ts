@@ -91,8 +91,10 @@ export const Config: z<Config> = z.object({
  *
  * `rows` are the stored record's own tables (empty when this lifecycle has no
  * record), and `floor` is the seq `sessionProjections.restore` may start at —
- * `undefined` when nothing needs folding, `0` when the caller must read the
- * complete log instead.
+ * `undefined` when nothing needs folding, `0` when some live unit has no row
+ * to seed from, so a window read may publish only the keys a prefix-free fold
+ * proves (`sessionProjections.restoreWindow`) and queue the complete read that
+ * writes the missing rows.
  */
 export interface ProjectionCheckpointRestore {
   /** Version- and identity-matching rows; read-only, owned by the cache. */
@@ -288,8 +290,10 @@ export class SessionProjectionCache extends Service {
    * registered units. Storing them repairs the one record defect a tail
    * restore cannot work around: a record written by a composition that
    * registered fewer units, or at an older unit `stateVersion`, leaves some
-   * live unit without a row, `restoreFloor` answers `0`, and every window read
-   * of that Session falls back to the complete log for good.
+   * live unit without a row and `restoreFloor` answers `0`. Until such a
+   * record is repaired, a window read publishes only the prefix-free keys it
+   * can prove and queues this backfill; afterwards the same window serves every
+   * key exactly.
    *
    * The write claims only a cut the caller can witness: the folded log must be
    * exactly the stored log (a balanced read's in-memory closers are not) and
@@ -361,12 +365,11 @@ export class SessionProjectionCache extends Service {
    * ProjectionCheckpointRestore.floor}. That fold is sound only while every
    * live unit still has a version-matching row the log extends past, so the
    * floor is the registry's own `restoreFloor` answer: `0` means some live unit
-   * must refold from the first event and the caller must fall back to a
-   * complete read, while `undefined` means no live unit needs folding at all.
-   * A lifecycle the cache never recorded has no rows, so it reads as that same
-   * fall-back. The rows are the stored record's own tables, not a copy —
-   * `restore` only reads them, and the caller must neither mutate nor retain
-   * them.
+   * has no row to seed from, while `undefined` means no live unit needs
+   * folding at all. A lifecycle the cache never recorded has no rows, so it
+   * reads as that same `0`. The rows are the stored record's own tables, not a
+   * copy — the registry only reads them, and the caller must neither mutate nor
+   * retain them.
    * @param meta - the stored session header (identity witness).
    * @param inheritedEventCount - exact inherited prefix length of the stored log.
    * @returns the identity-matched rows and their restore floor.

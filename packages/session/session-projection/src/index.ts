@@ -73,6 +73,26 @@ export interface ProjectionHandle<S> {
 }
 
 /**
+ * How a unit's complete-log state survives a trailing-window fold whose start
+ * the log prefix was never read from.
+ *
+ * `constant` — the state ignores both the header and every event (a boot
+ * constant such as intake limits), so any window folds to the same value.
+ * `last-wins` — the state is ONE slot whose every transition overwrites the
+ * whole slot from the event payload, so a window that contains at least one
+ * transition folds to the same state as the complete log: the prefix is
+ * superseded, never accumulated.
+ *
+ * A unit omitting this declaration can only be restored from a checkpoint row
+ * or from the complete log; a window read omits its key instead of publishing
+ * a state that may miss prefix contributions. Multi-slot or accumulating units
+ * (counters, arrays appended per event, independent last-wins fields) MUST NOT
+ * declare `last-wins`: one window transition does not overwrite their other
+ * fields.
+ */
+export type ProjectionWindowRecovery = 'constant' | 'last-wins'
+
+/**
  * One domain's state-driven computation unit: a pure synchronous fold plus
  * declarations and an optional client view — never an opaque getter. The framework drives
  * `apply` on every committed session event; the domain holds no
@@ -130,6 +150,13 @@ export interface ProjectionDefinition<K extends string, S> {
    * equivalence before retaining a version; schema acceptance alone is insufficient.
    */
   stateVersion: number
+  /**
+   * Whether a trailing-window fold that never read the log prefix can
+   * reconstruct this unit's state exactly. Omitted means no: a window read
+   * omits the key rather than serve a state missing prefix contributions.
+   * See {@link ProjectionWindowRecovery} for the two provable shapes.
+   */
+  windowRecovery?: ProjectionWindowRecovery
 }
 
 /**
@@ -223,6 +250,7 @@ interface ErasedDefinition {
     summary: boolean
   } | undefined
   stateVersion: number
+  windowRecovery: ProjectionWindowRecovery | undefined
 }
 
 /** Per-session per-unit watermark and fixed live-drive view buffer. */
@@ -398,6 +426,7 @@ export class SessionProjectionRegistry extends Service {
         ? undefined
         : { viewSchema: wire.viewSchema, view: state => wire.view(state as S), summary: wire.summary !== false },
       stateVersion: definition.stateVersion,
+      windowRecovery: definition.windowRecovery,
     }
     if (!Number.isSafeInteger(definition.stateVersion) || definition.stateVersion < 0) {
       throw new Error(`session projection ${JSON.stringify(definition.key)} stateVersion must be a non-negative integer, got ${String(definition.stateVersion)}`)
@@ -739,6 +768,98 @@ export class SessionProjectionRegistry extends Service {
         : def.init(header, inheritedEventCount)
       const from = usable ? row.seq : beforeBase
       const startIndex = from - baseSeq + 1
+      for (let index = startIndex; index < events.length; index++) {
+        const event = events[index]
+        const expectedSeq = SessionSeq(baseSeq + index)
+        if (event === undefined || event.seq !== expectedSeq) {
+          throw new Error(`session projection ${JSON.stringify(def.key)} cannot restore across missing seq ${String(expectedSeq)}`)
+        }
+        state = def.apply(state, event)
+      }
+      if (def.wire !== undefined) values[def.key] = def.wire.viewSchema.parse(def.wire.view(state))
+      refreshed[def.key] = { ver: def.stateVersion, seq: endSeq, val: state }
+    }
+    return {
+      snapshot: { asOfSeq: endSeq, values: values },
+      checkpoint: refreshed,
+    }
+  }
+
+  /**
+   * Restore a trailing window whose start the caller never decoded, publishing
+   * only the keys whose state is provably identical to a complete-log fold.
+   *
+   * A usable checkpoint row is the complete path's own seed, so its key is
+   * exact regardless of what the window covers. Without a usable row the unit
+   * must refold from `init`, which is exact only when the window reaches the
+   * first event (`baseSeq === 0`), when the unit declares
+   * {@link ProjectionWindowRecovery} `constant`, or when it declares
+   * `last-wins` AND the window itself contains at least one transition of that
+   * unit (the last one overwrites every prefix contribution). Every other key
+   * is omitted from the snapshot instead of publishing a state that may miss
+   * prefix contributions; the client treats a missing key as not-yet-known.
+   *
+   * The returned checkpoint covers exactly the published keys, so a caller
+   * that persists it never stores a window-derived state that omits the
+   * prefix.
+   * @param checkpoint - persisted rows for one session (possibly stale or empty).
+   * @param events - the stored events with `seq >= baseSeq`, in seq order.
+   * @param baseSeq - the seq `events` starts at.
+   * @param header - immutable metadata for the Session being restored.
+   * @param inheritedEventCount - exact fork-inherited prefix length.
+   * @returns exact window values at the supplied log end plus their refreshed rows.
+   */
+  restoreWindow(
+    checkpoint: ProjectionCheckpoint,
+    events: readonly SessionEvent[],
+    baseSeq: SessionLogOffset,
+    header: SessionHeader,
+    inheritedEventCount: SessionLogOffset,
+  ): { snapshot: ProjectionSnapshot; checkpoint: ProjectionCheckpoint } {
+    const endSeq: SessionSeqCursor = events.at(-1)?.seq ?? cursorBefore(baseSeq)
+    const beforeBase = cursorBefore(baseSeq)
+    const values: Record<string, unknown> = {}
+    const refreshed: ProjectionCheckpoint = {}
+    for (const registration of this.registrations.values()) {
+      if (registration.refs === 0) continue
+      const def = registration.def
+      const row = checkpoint[def.key]
+      const usable = row !== undefined
+        && row.ver === def.stateVersion
+        && row.seq >= beforeBase
+        && row.seq <= endSeq
+      // Without a usable seed only a window reaching the first event, a
+      // `constant` unit, or a `last-wins` unit the window itself rewrote can
+      // answer for the complete log.
+      const seeded = usable || baseSeq === 0
+      const recovery = def.windowRecovery
+      if (!seeded && recovery !== 'constant' && recovery !== 'last-wins') continue
+      let state = usable
+        ? def.stateSchema.parse(row.val)
+        : def.init(header, inheritedEventCount)
+      let start = usable ? row.seq : beforeBase
+      if (!seeded) {
+        if (recovery === 'constant') {
+          // Its state ignores the log, so no fold can move it off `init`.
+          start = endSeq
+        } else {
+          let transitioned = false
+          for (let index = 0; index < events.length; index++) {
+            const event = events[index]
+            if (event === undefined || event.seq !== SessionSeq(baseSeq + index)) {
+              throw new Error(`session projection ${JSON.stringify(def.key)} cannot restore across missing seq ${String(baseSeq + index)}`)
+            }
+            const next = def.apply(state, event)
+            if (!Object.is(next, state)) transitioned = true
+            state = next
+          }
+          // A unit the window never touched may still carry a prefix
+          // transition, so its `init` is not the complete path's state.
+          if (!transitioned) continue
+          start = endSeq
+        }
+      }
+      const startIndex = start - baseSeq + 1
       for (let index = startIndex; index < events.length; index++) {
         const event = events[index]
         const expectedSeq = SessionSeq(baseSeq + index)

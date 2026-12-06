@@ -105,6 +105,8 @@ export class WorkingDirectoryService extends Service {
       init: header => header.cwd ?? null,
       apply: (state, event) => event.type === 'working-directory/change' ? event.data.cwd : state,
       wire: { viewSchema: directorySchema, view: state => state },
+      // One last-wins slot replaced whole by the newest change payload.
+      windowRecovery: 'last-wins',
     })
     ctx.systemPrompt.context({
       name: 'working-directory:current',

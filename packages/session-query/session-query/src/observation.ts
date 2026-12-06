@@ -17,9 +17,33 @@ import type {} from '@deepseek-ai/dsh-session-projection-cache'
 import {
   SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE,
   SESSION_QUERY_DEFAULT_WINDOW_EVENTS,
+  SESSION_QUERY_OPENING_YIELD_MS,
+  SESSION_QUERY_OPENING_YIELD_WINDOW_MS,
+  SESSION_QUERY_WINDOW_TRAINING_DELAY_MS,
   SessionQueryError,
 } from './config.ts'
 import { readColdSessionLog, type ColdSessionLog } from './cold-read.ts'
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /**
+     * A window-only cold read finished the complete read that wrote the
+     * Session's missing projection checkpoint.
+     *
+     * Consumers that opened the Session before the checkpoint existed hold a
+     * window baseline carrying only the keys a prefix-free fold could prove.
+     * This event hands them the now-complete cut so they can republish the
+     * remaining keys; a live Session's own projection frames still win on
+     * every key they advanced past this cut.
+     * @param value - the trained Session and its complete projection baseline.
+     * @mode emit
+     */
+    'session-query/checkpoint-trained'(value: {
+      readonly sessionId: SessionId
+      readonly projections: ProjectionSnapshot
+    }): void
+  }
+}
 
 /** One exact immutable Session cut retained for the caller's read lifetime. */
 export interface SessionObservation extends Disposable {
@@ -71,11 +95,16 @@ export interface SessionObservationOptions {
    *
    * The window always ends at the stored log's last event and covers at least
    * the caller's `floor`; a projection read additionally widens it to reach the
-   * projection cache's restore floor. Every configuration that cannot be served
-   * exactly this way — a historical generation, a seeded fork cut, a backend
-   * without `readTail`, an unusable checkpoint, a tail that needs synthetic
-   * closers — falls back to the complete-log path, so the observation is
-   * identical either way. Omit to read the complete log.
+   * projection cache's restore floor. A Session whose checkpoint is missing or
+   * incomplete still reads as a window: the projection publishes only the keys
+   * a prefix-free fold proves exact (a usable checkpoint row, a window reaching
+   * the first event, or a unit declaring `windowRecovery`), and one complete
+   * read is queued afterwards to write the checkpoint later opens seed from.
+   * Every other configuration that cannot be served exactly — a historical
+   * generation, a seeded fork cut, a backend without `readTail`, a cache that
+   * refuses the lifecycle, an inherited cut, a tail that needs synthetic
+   * closers — falls back to the complete-log path. Omit to read the complete
+   * log.
    */
   readonly window?: {
     /** Lowest seq the observation must cover; the window widens to reach it. */
@@ -117,6 +146,10 @@ interface PreparedEntry {
  */
 export class SessionObservationReader {
   private readonly cache = new Map<SessionId, PreparedEntry>()
+  /** Session ids with a checkpoint-training run queued or in flight. */
+  private readonly windowTraining = new Set<SessionId>()
+  /** `performance.now()` of the last window read served; 0 before the first one. */
+  private lastWindowReadAt = 0
 
   /**
    * @param ctx - context carrying Session and optional persistence/projection services.
@@ -168,12 +201,14 @@ export class SessionObservationReader {
    * Observe the stored log's trailing window without decoding the complete log.
    *
    * The cut is exact because the complete path is: a `deferEvents` read open
-   * yields the same header and fork cut, `readTail` yields the same trailing
-   * events with the log's true length and window base, and the projection cache
-   * supplies the identity-matched checkpoint rows that
-   * `sessionProjections.restore` folds that window from. Every condition this
-   * path cannot satisfy exactly returns `undefined`, so the caller reads the
-   * complete log and its results and refusals stay authoritative.
+   * yields the same header and fork cut, and `readTail` yields the same trailing
+   * events with the log's true length and window base. Projections fold that
+   * window from the identity-matched checkpoint rows when the cache has them;
+   * with no complete checkpoint the window publishes only the keys a
+   * prefix-free fold proves exact and queues the complete read that writes the
+   * missing checkpoint. Every condition this path cannot satisfy exactly
+   * returns `undefined`, so the caller reads the complete log and its results
+   * and refusals stay authoritative.
    * @param sessionId - logical Session identity.
    * @param options - cancellation, projection selection, and the required window floor.
    * @returns the windowed observation, or `undefined` when the complete log must be read.
@@ -209,8 +244,9 @@ export class SessionObservationReader {
         // The cache refuses an inconsistent lifecycle header; the complete path repeats the refusal.
         return undefined
       }
-      // `0` means a live unit has no usable row the stored log extends past.
-      if (restoreFloor === 0) return undefined
+      // `0` means a live unit has no usable row the stored log extends past:
+      // the window then publishes only keys a prefix-free fold can prove and
+      // queues the complete read that writes the checkpoint this Session lacks.
     }
     const openOptions = signal === undefined ? { deferEvents: true } : { deferEvents: true, signal }
     let handle
@@ -231,7 +267,7 @@ export class SessionObservationReader {
       if (requested !== undefined && requested < required) {
         required = SessionLogOffset(Math.max(0, requested - this.windowEvents))
       }
-      if (restoreFloor !== undefined && restoreFloor < required) required = restoreFloor
+      if (restoreFloor !== undefined && restoreFloor > 0 && restoreFloor < required) required = restoreFloor
       if (required < tail.baseSeq) {
         const needed = tail.logLength - required
         if (needed > tail.events.length) {
@@ -247,16 +283,30 @@ export class SessionObservationReader {
       // A tail that would need synthetic closers is balanced by the complete
       // path from the whole log; a window cannot reconstruct them exactly.
       if (!windowedTailIsBalanced(tail.events, tail.baseSeq)) return undefined
+      // No usable checkpoint row for at least one live unit: a fold seeded from
+      // the rows that ARE usable stays exact, and every other unit may publish
+      // only when its own state proves prefix-free. Keys that cannot prove it
+      // are omitted instead of served with missing prefix contributions.
+      const seedless = restoreFloor === 0
       let projections: ProjectionSnapshot | undefined
       if (registry !== undefined) {
         try {
-          projections = registry
-            .restore(checkpoint, tail.events, tail.baseSeq, handle.header, handle.inheritedEventCount)
-            .snapshot
+          projections = seedless
+            ? registry
+              .restoreWindow(checkpoint, tail.events, tail.baseSeq, handle.header, handle.inheritedEventCount)
+              .snapshot
+            : registry
+              .restore(checkpoint, tail.events, tail.baseSeq, handle.header, handle.inheritedEventCount)
+              .snapshot
         } catch {
           return undefined
         }
       }
+      // The next cold read can seed a complete tail restore once this Session's
+      // checkpoint exists; the window already served its cut, so training runs
+      // after the snapshot on its own complete read.
+      if (seedless) this.scheduleWindowTraining(sessionId)
+      this.lastWindowReadAt = performance.now()
       return this.windowLease({
         header: handle.header,
         inheritedEventCount: handle.inheritedEventCount,
@@ -272,6 +322,72 @@ export class SessionObservationReader {
         // The window is already fully read; a close failure cannot change it.
       }
     }
+  }
+
+  /**
+   * Queue the complete read that writes this cold Session's projection
+   * checkpoint.
+   *
+   * A window read never decodes the log prefix, so it cannot compute the units
+   * whose state accumulates one; the persisted checkpoint is what makes the
+   * NEXT cold read exact. Training is deliberately detached from the request:
+   * the first screen already answered from the window, and only the durable
+   * write benefits later reads. One run per Session is queued at a time, and a
+   * live Session — whose registry cells already hold the complete fold — is
+   * left to the cache's own write-behind.
+   * @param sessionId - Session whose missing checkpoint the complete read rebuilds.
+   */
+  private scheduleWindowTraining(sessionId: SessionId): void {
+    if (this.windowTraining.has(sessionId)) return
+    this.windowTraining.add(sessionId)
+    const timer = setTimeout(() => { void this.trainWindowCheckpoint(sessionId) }, SESSION_QUERY_WINDOW_TRAINING_DELAY_MS)
+    timer.unref?.()
+  }
+
+  /** Run one queued complete read, then release its cached preparation. */
+  private async trainWindowCheckpoint(sessionId: SessionId): Promise<void> {
+    try {
+      // Activation publishes the Session with the complete fold already in its
+      // registry cells, so joining it is cheaper than a second complete read and
+      // never competes with the activation's own read.
+      const live = this.ctx.sessions.get(sessionId)
+      if (live !== undefined) {
+        const projections = this.ctx.get('sessionProjections')?.snapshot(live)
+        if (projections !== undefined) this.publishCheckpointTrained(sessionId, projections)
+        return
+      }
+      const { observation } = await this.acquire(sessionId, { projectionMode: 'all' })
+      if (observation.projections !== undefined) {
+        this.publishCheckpointTrained(sessionId, observation.projections)
+      }
+      observation[Symbol.dispose]()
+    } catch {
+      // Training is an optimization: the window read already served its cut and
+      // the next cold read simply queues it again.
+    } finally {
+      this.windowTraining.delete(sessionId)
+      this.evictUnpinned(sessionId)
+    }
+  }
+
+  /**
+   * Announce one trained baseline without letting a listener failure undo it.
+   * @param sessionId - Session whose complete projection cut is now available.
+   * @param projections - the complete baseline at the stored log end.
+   */
+  private publishCheckpointTrained(sessionId: SessionId, projections: ProjectionSnapshot): void {
+    try {
+      this.ctx.emit('session-query/checkpoint-trained', { sessionId, projections })
+    } catch {
+      // Publishing is advisory; the durable checkpoint is already written.
+    }
+  }
+
+  /** Drop one cached preparation once nothing pins it, so training does not retain a complete log. */
+  private evictUnpinned(sessionId: SessionId): void {
+    const entry = this.cache.get(sessionId)
+    if (entry === undefined || entry.refs > 0) return
+    this.cache.delete(sessionId)
   }
 
   /** Read one trailing window, treating a backend refusal as "read the complete log instead". */
@@ -339,6 +455,7 @@ export class SessionObservationReader {
       }
       let entry = this.cachedEntry(persistence.identity, sessionId, snapshot.revision)
       if (entry === undefined) {
+        await this.yieldOpening()
         const loaded = await this.loadSource(persistence, sessionId, signal)
         throwIfObservationAborted(signal)
         const attached = this.ctx.sessions.get(sessionId)
@@ -413,6 +530,22 @@ export class SessionObservationReader {
       )
     }
     return snapshot
+  }
+
+  /**
+   * Give an opening frame the loop before this complete read occupies it.
+   *
+   * The reads that follow a first screen — activation's resume and the Session
+   * list — each decode the complete log synchronously on the Host loop. A
+   * window opening is only a few milliseconds of work, so without this yield
+   * the frame it just produced can sit behind one or two second-scale complete
+   * reads. Only a complete read that starts right after a window read pays this
+   * short delay; anything later (and the queue-training read) does not.
+   */
+  private async yieldOpening(): Promise<void> {
+    if (this.lastWindowReadAt === 0) return
+    if (performance.now() - this.lastWindowReadAt > SESSION_QUERY_OPENING_YIELD_WINDOW_MS) return
+    await new Promise<void>((resolve) => { setTimeout(resolve, SESSION_QUERY_OPENING_YIELD_MS) })
   }
 
   /** Read the complete balanced cold log, mapping backend failures to the query taxonomy. */

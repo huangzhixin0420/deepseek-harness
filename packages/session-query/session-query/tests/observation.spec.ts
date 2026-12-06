@@ -27,6 +27,8 @@ declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionMap {
     /** Test-only counting unit: prompts folded through a seq. */
     windowPrompts: number
+    /** Test-only last-wins unit: the newest recorded working directory. */
+    windowCwd: string | null
   }
 }
 
@@ -992,7 +994,7 @@ describe('SessionObservationReader trailing window', () => {
     await ctx.fiber.dispose()
   })
 
-  it('falls back to the complete read when a live unit has no usable checkpoint row', async () => {
+  it('serves a window with only prefix-free projections and queues the complete read', async () => {
     const ctx = await readerContext()
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.sessionProjections.register({
@@ -1000,25 +1002,106 @@ describe('SessionObservationReader trailing window', () => {
       stateVersion: 1,
       stateSchema: z.number(),
       init: () => 0,
-      apply: state => state,
+      apply: (state, event) => event.type === 'user/message' ? state + 1 : state,
       wire: { viewSchema: z.number(), view: state => state },
     })
+    await ctx.sessionProjections.register({
+      key: 'windowCwd',
+      stateVersion: 1,
+      stateSchema: z.string().nullable(),
+      init: () => null,
+      apply: (state, event) => event.type === 'working-directory/change' ? event.data.cwd : state,
+      wire: { viewSchema: z.string().nullable(), view: state => state },
+      windowRecovery: 'last-wins',
+    })
     const meta = header('window-no-checkpoint')
-    const store = new Map([[meta.id, { header: meta, events: conversationLog(10), revision: 'r1' }]])
+    const events: SessionEvent[] = [
+      messageEvent(0, 'prefix prompt'),
+      { type: 'working-directory/change', seq: SessionSeq(1), time: 2, data: { cwd: '/prefix' } },
+      ...conversationLog(300).map((event, index) => ({ ...event, seq: SessionSeq(index + 2), time: index + 3 })),
+      { type: 'working-directory/change', seq: SessionSeq(902), time: 903, data: { cwd: '/window' } },
+    ]
+    const store = new Map([[meta.id, { header: meta, events, revision: 'r1' }]])
     const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
     ctx.provide('sessionPersistence', stubPersistence(store, counters))
-    ctx.provide('sessionProjectionCache', {
+    const cache = {
       checkpointForRestore: vi.fn().mockReturnValue({ rows: {}, floor: SessionLogOffset(0) }),
-      hydratePrepared: () => ({ asOfSeq: -1, values: {} }),
-      backfillPrepared: () => undefined,
-    } as never)
+      hydratePrepared: (session: Session, log: readonly SessionEvent[]) =>
+        ctx.sessionProjections.hydrate(session, {}, log, SessionLogOffset(0)),
+      backfillPrepared: vi.fn(),
+    }
+    ctx.provide('sessionProjectionCache', cache as never)
+    vi.useFakeTimers()
+    const reader = new SessionObservationReader(ctx)
+    // The complete path's own fold, computed without a Session or a cold read.
+    const complete = ctx.sessionProjections.restore({}, events, SessionLogOffset(0), meta, SessionLogOffset(0)).snapshot
 
-    using observed = await new SessionObservationReader(ctx).read(meta.id, { window: {} })
+    using observed = await reader.read(meta.id, { window: {} })
 
-    expect(observed.source).toBe('prepared')
-    expect(observed.baseSeq).toBe(SessionLogOffset(0))
+    // The opening cut is the complete path's cut; no complete read happened.
+    expect(observed.source).toBe('window')
+    expect(observed.baseSeq).toBe(SessionLogOffset(events.length - 500))
+    expect(observed.cursor).toBe(complete.asOfSeq)
+    expect(observed.events).toEqual(events.slice(events.length - 500))
+    // A `last-wins` unit the window rewrote is exact; the accumulating unit is
+    // omitted instead of served with a missing prefix.
+    expect(observed.projections?.values).toEqual({ windowCwd: '/window' })
+    expect(observed.projections?.values.windowCwd).toBe(complete.values.windowCwd)
+    expect(observed.projections?.asOfSeq).toBe(complete.asOfSeq)
+    expect('windowPrompts' in (observed.projections?.values ?? {})).toBe(false)
+    expect(counters.read).toBe(0)
+    expect(counters.readTail).toBe(1)
+
+    // Training reads the complete log and writes the checkpoint the next open seeds from.
+    const trained: { sessionId: string; projections: { asOfSeq: number; values: Record<string, unknown> } }[] = []
+    ctx.on('session-query/checkpoint-trained', (value) => { trained.push(value as never) })
+    await vi.runAllTimersAsync()
     expect(counters.read).toBe(1)
-    expect(counters.readTail).toBe(0)
+    expect(cache.backfillPrepared).toHaveBeenCalledOnce()
+    // The complete baseline is republished so an already-open consumer can fill
+    // the keys the window could not prove.
+    expect(trained).toHaveLength(1)
+    expect(trained[0]?.sessionId).toBe(meta.id)
+    expect(trained[0]?.projections.asOfSeq).toBe(complete.asOfSeq)
+    expect(trained[0]?.projections.values).toEqual(complete.values)
+    vi.useRealTimers()
+    await ctx.fiber.dispose()
+  })
+
+  it('serves complete projections on the second open once training wrote the checkpoint', async () => {
+    const ctx = await readerContext()
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.sessionProjections.register({
+      key: 'windowPrompts',
+      stateVersion: 1,
+      stateSchema: z.number(),
+      init: () => 0,
+      apply: (state, event) => event.type === 'user/message' ? state + 1 : state,
+      wire: { viewSchema: z.number(), view: state => state },
+    })
+    const meta = header('window-after-training')
+    const events = conversationLog(300)
+    const store = new Map([[meta.id, { header: meta, events, revision: 'r1' }]])
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
+    ctx.provide('sessionPersistence', stubPersistence(store, counters))
+    const cache = {
+      // Always answer from the complete-log fold, as a trained checkpoint does.
+      checkpointForRestore: vi.fn().mockReturnValue(checkpointAt(events, events.length - 500)),
+      hydratePrepared: (session: Session, log: readonly SessionEvent[]) =>
+        ctx.sessionProjections.hydrate(session, {}, log, SessionLogOffset(0)),
+      backfillPrepared: vi.fn(),
+    }
+    ctx.provide('sessionProjectionCache', cache as never)
+    const reader = new SessionObservationReader(ctx)
+
+    using first = await reader.read(meta.id, { window: {} })
+    using second = await reader.read(meta.id, { window: {} })
+    const full = await reader.read(meta.id)
+
+    expect(first.source).toBe('window')
+    expect(second.source).toBe('window')
+    expect(second.projections?.values).toEqual(full.projections?.values)
+    expect(second.projections?.asOfSeq).toBe(full.projections?.asOfSeq)
     await ctx.fiber.dispose()
   })
 

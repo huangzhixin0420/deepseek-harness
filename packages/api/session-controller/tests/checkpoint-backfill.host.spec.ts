@@ -1,8 +1,8 @@
 /**
- * A cold complete read repairs the projection checkpoint a leaner composition
- * left without unit rows: once the full fold has stored its cut, the next Host
- * lifetime serves the identical cut from the trailing window instead of
- * decoding the whole log again.
+ * A cold window read falls back no more: with no usable unit row it serves the
+ * trailing window, publishes only the keys a prefix-free fold proves, and
+ * queues the complete read that repairs the checkpoint. The next Host lifetime
+ * then serves the identical cut from the tail, projections included.
  */
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -179,25 +179,28 @@ describe('cold complete read backfills a broken checkpoint', () => {
       },
     }))
 
-    // First Host lifetime: the missing row forces the complete-log path.
+    // First Host lifetime: no usable row, so the opening serves the window and
+    // queues the complete read instead of decoding the whole log up front.
     const before = { deferredOpens: 0, fullReads: 0, tailReads: 0 }
     const first = await hostLifetime(persistenceRoot, cacheRoot, before)
-    using full = await first.sessionQuery.observeSession(header.id, { window: {} })
-    expect(full.source).toBe('prepared')
-    expect(before.fullReads).toBe(1)
-    expect(full.cursor).toBe(SessionSeq(events.length - 1))
-    expect(full.projections).toEqual({ asOfSeq: SessionSeq(events.length - 1), values: { windowPrompts: 300 } })
+    using firstWindow = await first.sessionQuery.observeSession(header.id, { window: {} })
+    expect(firstWindow.source).toBe('window')
+    expect(before.fullReads).toBe(0)
+    expect(firstWindow.cursor).toBe(SessionSeq(events.length - 1))
+    // The counting unit accumulates every prefix event, so the window cannot
+    // prove it and omits it rather than serving a partial count.
+    expect(firstWindow.projections).toEqual({ asOfSeq: SessionSeq(events.length - 1), values: {} })
 
-    // The full prepare offered its fold to the cache; the record now carries
-    // the row a tail restore needs.
+    // The queued complete read offers its fold to the cache; the record now
+    // carries the row a tail restore needs.
     await vi.waitFor(async () => {
       const document = JSON.parse(await readFile(recordPath, 'utf8')) as { record: unknown }
       const stored = checkpointRecord.parse(document.record)
       expect(stored.rows.windowPrompts?.seq).toBe(SessionSeq(events.length - 1))
-    }, { timeout: 5_000 })
+    }, { timeout: 20_000 })
     await first.fiber.dispose()
 
-    // Second Host lifetime: no prepared memo, so the same open re-reads.
+    // Second Host lifetime: the repaired row seeds the same cut from the tail.
     const after = { deferredOpens: 0, fullReads: 0, tailReads: 0 }
     const second = await hostLifetime(persistenceRoot, cacheRoot, after)
     using windowed = await second.sessionQuery.observeSession(header.id, { window: {} })
@@ -207,9 +210,9 @@ describe('cold complete read backfills a broken checkpoint', () => {
     expect(after.tailReads).toBe(1)
     expect(after.fullReads).toBe(0)
     expect(windowed.baseSeq).toBe(SessionLogOffset(events.length - 500))
-    expect(windowed.cursor).toBe(full.cursor)
-    expect(windowed.events).toEqual(full.events.slice(events.length - 500))
-    expect(windowed.projections).toEqual(full.projections)
+    expect(windowed.cursor).toBe(firstWindow.cursor)
+    expect(windowed.events).toEqual(firstWindow.events)
+    expect(windowed.projections).toEqual({ asOfSeq: SessionSeq(events.length - 1), values: { windowPrompts: 300 } })
     expect(second.sessions.get(header.id)).toBeUndefined()
   })
 })

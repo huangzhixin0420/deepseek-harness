@@ -5,6 +5,7 @@ import { Deque } from '@deepseek-ai/dsh-deque'
 import type {
   Session, SessionId,
 } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-session-query'
 import type {
   SessionControlBaseline,
   SessionControlFrame,
@@ -26,6 +27,21 @@ export class SessionControlController {
         seq,
         // Every projection definition validates its value before change publication.
         changes: changes as SessionProjectionUpdate['changes'],
+      })
+    })
+    // A cold open that had no checkpoint published only the keys a prefix-free
+    // window fold could prove; once the complete read trained the checkpoint,
+    // republish the whole baseline so an already-open consumer fills the rest.
+    // Keys it already holds keep the same watermark and ignore this frame.
+    ctx.on('session-query/checkpoint-trained', ({ sessionId, projections }) => {
+      this.broadcast({
+        type: 'projection',
+        sessionId,
+        seq: projections.asOfSeq,
+        changes: Object.entries(projections.values).map(([key, val]) => ({
+          key,
+          val: val as SessionProjectionUpdate['changes'][number]['val'],
+        })),
       })
     })
     ctx.effect(() => () => {
