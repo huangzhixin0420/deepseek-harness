@@ -103,12 +103,29 @@ export interface SessionObservationOptions {
    * Every other configuration that cannot be served exactly — a historical
    * generation, a seeded fork cut, a backend without `readTail`, a cache that
    * refuses the lifecycle, an inherited cut, a tail that needs synthetic
-   * closers — falls back to the complete-log path. Omit to read the complete
-   * log.
+   * closers — falls back to the complete-log path. A caller whose keys the
+   * window could not prove also falls back, so a required value is never
+   * reported as absent. Omit to read the complete log.
    */
   readonly window?: {
     /** Lowest seq the observation must cover; the window widens to reach it. */
     readonly floor?: SessionLogOffsetType
+    /**
+     * Projection keys this caller cannot do without.
+     *
+     * A window read without a usable checkpoint row publishes only the keys a
+     * prefix-free fold proves exact (see `restoreWindow`); a required key that
+     * stays unpublished may still carry a prefix transition, so the read
+     * cannot answer for it. The read then returns the complete-log path
+     * instead of serving a caller that would have to treat a missing key as
+     * absent state. With a usable checkpoint row (or a window reaching the
+     * first event) every key is exact and this list changes nothing.
+     *
+     * Consumers that need only a couple of projection values (the Agent
+     * resume preflight, the skill catalog) pass their keys here so the common
+     * case reads a tail instead of decoding the complete log.
+     */
+    readonly requiredKeys?: readonly string[]
   }
 }
 
@@ -134,6 +151,16 @@ interface PreparedEntry {
   backfilled: boolean
 }
 
+/** One complete cold read every concurrent caller of the same revision shares. */
+interface PendingLoad {
+  /** Persistence instance whose revision this read decodes. */
+  readonly persistenceIdentity: symbol
+  /** Stored revision being decoded; a newer revision starts a new load. */
+  readonly revision: SessionPersistenceRevision
+  /** Resolves to the first caller's prepared entry, or `undefined` once it was attached as a live Session. */
+  readonly promise: Promise<PreparedEntry | undefined>
+}
+
 /**
  * Builds point observations without a corpus listing preflight.
  *
@@ -146,6 +173,8 @@ interface PreparedEntry {
  */
 export class SessionObservationReader {
   private readonly cache = new Map<SessionId, PreparedEntry>()
+  /** Complete reads currently decoding, shared by every concurrent caller of the same revision. */
+  private readonly pendingLoads = new Map<SessionId, PendingLoad>()
   /** Session ids with a checkpoint-training run queued or in flight. */
   private readonly windowTraining = new Set<SessionId>()
   /** `performance.now()` of the last window read served; 0 before the first one. */
@@ -302,6 +331,18 @@ export class SessionObservationReader {
           return undefined
         }
       }
+      // A caller that cannot tolerate a missing key asks for the complete log
+      // instead: a window without a usable row publishes only what it can
+      // prove, and an unpublished key may still carry a prefix transition.
+      const requiredKeys = options.window?.requiredKeys
+      if (requiredKeys !== undefined && requiredKeys.length > 0) {
+        // Without a projection registry the window carries no values at all,
+        // so the complete path must serve (and report) whatever it can.
+        if (projections === undefined) return undefined
+        for (const key of requiredKeys) {
+          if (!(key in projections.values)) return undefined
+        }
+      }
       // The next cold read can seed a complete tail restore once this Session's
       // checkpoint exists; the window already served its cut, so training runs
       // after the snapshot on its own complete read.
@@ -455,43 +496,31 @@ export class SessionObservationReader {
       }
       let entry = this.cachedEntry(persistence.identity, sessionId, snapshot.revision)
       if (entry === undefined) {
-        await this.yieldOpening()
-        const loaded = await this.loadSource(persistence, sessionId, signal)
-        throwIfObservationAborted(signal)
-        const attached = this.ctx.sessions.get(sessionId)
-        if (attached !== undefined) return { observation: this.live(attached, projectionMode), session: attached }
-        // The handle marks persisted events as adoptable; synthetic closers
-        // are owned by this read, so the combined seed needs no copy.
-        const seed = loaded.events
-        let session: Session
-        try {
-          session = this.ctx.sessions.prepare(sessionId, {
-            seed,
-            meta: structuredClone(loaded.header),
-            inheritedEventCount: loaded.inheritedEventCount,
-            eventState: loaded.eventState,
-          })
-        } catch (error: unknown) {
-          // The store rejects an id with a live owner: that owner is the
-          // fresher source, so retry the live path. Any other rejection means
-          // the stored log failed restore validation.
-          if (this.ctx.sessions.get(sessionId) !== undefined) continue
-          throw new SessionQueryError(
-            `stored session "${sessionId}" is corrupt: ${errorMessage(error)}`,
-            'SESSION_QUERY_CORRUPT_SESSION',
-            { cause: error },
-          )
+        const inFlight = this.pendingLoads.get(sessionId)
+        if (inFlight !== undefined
+          && inFlight.persistenceIdentity === persistence.identity
+          && inFlight.revision === snapshot.revision) {
+          // Another caller is already decoding this exact stored revision:
+          // join that read instead of paying a second complete decode. The
+          // shared load ignores this caller's cancellation; the wait below
+          // still ends promptly when this caller aborts.
+          entry = await this.awaitLoad(inFlight.promise, signal)
+          if (entry === undefined) continue
+        } else {
+          await this.yieldOpening()
+          const pending: PendingLoad = {
+            persistenceIdentity: persistence.identity,
+            revision: snapshot.revision,
+            promise: this.loadEntry(persistence, sessionId, snapshot.revision, signal),
+          }
+          this.pendingLoads.set(sessionId, pending)
+          try {
+            entry = await this.awaitLoad(pending.promise, signal)
+          } finally {
+            if (this.pendingLoads.get(sessionId) === pending) this.pendingLoads.delete(sessionId)
+          }
+          if (entry === undefined) continue
         }
-        entry = {
-          persistenceIdentity: persistence.identity,
-          revision: snapshot.revision,
-          session,
-          events: Object.freeze(seed),
-          storedEventCount: loaded.storedEventCount,
-          refs: 0,
-          backfilled: false,
-        }
-        this.store(sessionId, entry)
       }
 
       let projections: ProjectionSnapshot | undefined
@@ -546,6 +575,82 @@ export class SessionObservationReader {
     if (this.lastWindowReadAt === 0) return
     if (performance.now() - this.lastWindowReadAt > SESSION_QUERY_OPENING_YIELD_WINDOW_MS) return
     await new Promise<void>((resolve) => { setTimeout(resolve, SESSION_QUERY_OPENING_YIELD_MS) })
+  }
+
+  /**
+   * Decode one complete stored log into a reusable preparation.
+   *
+   * This is the shared half of a cold read: it runs with the signal of the
+   * caller that started it. A peer that joins later waits under its own
+   * cancellation, so a join ends promptly even while this read continues; a
+   * read the starter cancels fails for every waiter, and each of them simply
+   * reads again.
+   * @param persistence - the mounted backend.
+   * @param sessionId - the stored Session to read.
+   * @param revision - the revision observed before the read, recorded on the entry.
+   * @param signal - the starting caller's cancellation, propagated to the backend.
+   * @returns the cached preparation, or `undefined` when the Session became live first.
+   */
+  private async loadEntry(
+    persistence: SessionPersistence,
+    sessionId: SessionId,
+    revision: SessionPersistenceRevision,
+    signal: AbortSignal | undefined,
+  ): Promise<PreparedEntry | undefined> {
+    const loaded = await this.loadSource(persistence, sessionId, signal)
+    const attached = this.ctx.sessions.get(sessionId)
+    if (attached !== undefined) return undefined
+    // The handle marks persisted events as adoptable; synthetic closers
+    // are owned by this read, so the combined seed needs no copy.
+    const seed = loaded.events
+    let session: Session
+    try {
+      session = this.ctx.sessions.prepare(sessionId, {
+        seed,
+        meta: structuredClone(loaded.header),
+        inheritedEventCount: loaded.inheritedEventCount,
+        eventState: loaded.eventState,
+      })
+    } catch (error: unknown) {
+      // The store rejects an id with a live owner: that owner is the fresher
+      // source, so the caller retries the live path. Any other rejection means
+      // the stored log failed restore validation.
+      if (this.ctx.sessions.get(sessionId) !== undefined) return undefined
+      throw new SessionQueryError(
+        `stored session "${sessionId}" is corrupt: ${errorMessage(error)}`,
+        'SESSION_QUERY_CORRUPT_SESSION',
+        { cause: error },
+      )
+    }
+    const entry: PreparedEntry = {
+      persistenceIdentity: persistence.identity,
+      revision,
+      session,
+      events: Object.freeze(seed),
+      storedEventCount: loaded.storedEventCount,
+      refs: 0,
+      backfilled: false,
+    }
+    this.store(sessionId, entry)
+    return entry
+  }
+
+  /**
+   * Wait for a shared or owned load while still honouring this caller's cancellation.
+   * @param promise - the in-flight complete read.
+   * @param signal - this caller's cancellation.
+   * @returns the load result.
+   */
+  private async awaitLoad(
+    promise: Promise<PreparedEntry | undefined>,
+    signal: AbortSignal | undefined,
+  ): Promise<PreparedEntry | undefined> {
+    try {
+      return await raceObservationAbort(promise, signal)
+    } catch (error: unknown) {
+      throwIfObservationAborted(signal)
+      throw error
+    }
   }
 
   /** Read the complete balanced cold log, mapping backend failures to the query taxonomy. */
@@ -730,6 +835,33 @@ function windowedTailIsBalanced(events: readonly SessionEvent[], baseSeq: Sessio
 function throwIfObservationAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted !== true) return
   throw new SessionQueryError(
+    'session observation was aborted',
+    'SESSION_QUERY_ABORTED',
+    { cause: signal.reason },
+  )
+}
+
+/**
+ * Race one shared load against a caller's cancellation without cancelling the load.
+ * @param work - shared promise other callers also await.
+ * @param signal - this caller's cancellation, if any.
+ * @returns the work result.
+ */
+function raceObservationAbort<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (signal === undefined) return work
+  if (signal.aborted) return Promise.reject(abortedObservation(signal))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => { reject(abortedObservation(signal)) }
+    signal.addEventListener('abort', onAbort, { once: true })
+    work.then(
+      (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      (error: unknown) => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
+  })
+}
+
+function abortedObservation(signal: AbortSignal): SessionQueryError {
+  return new SessionQueryError(
     'session observation was aborted',
     'SESSION_QUERY_ABORTED',
     { cause: signal.reason },

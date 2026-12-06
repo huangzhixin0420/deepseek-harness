@@ -9143,7 +9143,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionObservationOptions',
-    declaration: 'export interface SessionObservationOptions {\n    readonly signal?: AbortSignal;\n    readonly projectionMode?: \'all\' | \'none\';\n    readonly window?: {\n        readonly floor?: SessionLogOffsetType;\n    };\n}',
+    declaration: 'export interface SessionObservationOptions {\n    readonly signal?: AbortSignal;\n    readonly projectionMode?: \'all\' | \'none\';\n    readonly window?: {\n        readonly floor?: SessionLogOffsetType;\n        readonly requiredKeys?: readonly string[];\n    };\n}',
   },
   {
     name: 'SessionObserveEventRequest',

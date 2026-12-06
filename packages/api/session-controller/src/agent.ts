@@ -9,7 +9,7 @@ import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
-import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
+import { SESSION_QUERY_OPENING_YIELD_MS, SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
 
@@ -293,7 +293,15 @@ export class ApiSessionAgentController {
   private async resume(sessionId: SessionId, supplied?: SessionObservation): Promise<Agent> {
     if (supplied !== undefined) return this.resumeObserved(sessionId, supplied)
     try {
-      using observation = await this.ctx.sessionQuery.observeSession(sessionId)
+      // Resuming needs the header and the recorded preset, never the event
+      // list: the Agent loop reads the complete log itself when it takes the
+      // write handle. A tail window answers both, so a Session with a usable
+      // projection checkpoint is not decoded twice for one resume. A window
+      // that cannot prove `agentPreset` falls back to the complete read, so a
+      // preset recorded in the prefix is never mistaken for the header's.
+      using observation = await this.ctx.sessionQuery.observeSession(sessionId, {
+        window: { requiredKeys: ['agentPreset'] },
+      })
       return await this.resumeObserved(sessionId, observation)
     } catch (error: unknown) {
       if (error instanceof SessionQueryError
@@ -318,6 +326,17 @@ export class ApiSessionAgentController {
     const published = this.ctx.sessions.get(sessionId)
     if (published !== undefined && hasApiSessionSubagentOwner(published)) {
       throw new ApiSessionSubagentOwnership(sessionId)
+    }
+    // A window observation is the opening's own read: the Agent loop is about
+    // to decode the complete log, which is synchronous CPU on this loop. Give
+    // the opening frame the same yield the window reader orders before its
+    // complete reads, so a first screen that was just served is not delivered
+    // from behind the resume it started.
+    if (observation.source === 'window') {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, SESSION_QUERY_OPENING_YIELD_MS)
+        timer.unref?.()
+      })
     }
     return (await this.ctx.agents.resume({
       resumeSessionId: sessionId,

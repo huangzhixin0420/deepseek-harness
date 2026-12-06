@@ -2,7 +2,7 @@
 
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
-import SessionStore, { SessionId, type Session } from '@deepseek-ai/dsh-session'
+import SessionStore, { SESSION_FORMAT_VERSION, SessionId, type Session } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { SessionRecord } from '@deepseek-ai/dsh-session-query'
 import { resolve } from 'node:path'
@@ -344,5 +344,40 @@ describe('Session-list work slices', () => {
     ])
     expect(h.ctx.agents.get(SessionId('queued'))).toBeDefined()
     expect(h.ctx.sessions.get(SessionId('removed'))).toBeUndefined()
+  })
+})
+
+describe('Session-list reads', () => {
+  it('serves a row whose projection cache is missing without reading any log', async () => {
+    const ctx = new Context()
+    contexts.add(ctx)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    ctx.provide('attachments', { imageLimits: TEST_IMAGE_LIMITS } as never)
+    const list = new ApiSessionList(ctx, 8)
+    await list.initialize()
+    const header = {
+      version: SESSION_FORMAT_VERSION,
+      id: SessionId('uncached-cold'),
+      createdAt: 7,
+      isSeeded: false,
+      cwd: '/workspace',
+    } as const
+    const records: SessionRecord[] = [{ header, live: false, persisted: true }]
+    const observeSession = vi.fn()
+    const open = vi.fn()
+    ctx.provide('sessionQuery', { listSessions: async () => records, observeSession } as never)
+    ctx.provide('sessionPersistence', { open } as never)
+
+    const items = await list.list()
+
+    // A cold row without a cached projection stays a row: its missing values are
+    // unknown, never a reason to open the log or activate the Session.
+    expect(items).toHaveLength(1)
+    expect(items[0]).toMatchObject({ sessionId: 'uncached-cold', cwd: '/workspace', agentAvailable: false })
+    expect(items[0]?.projections).toBeUndefined()
+    expect(observeSession).not.toHaveBeenCalled()
+    expect(open).not.toHaveBeenCalled()
   })
 })

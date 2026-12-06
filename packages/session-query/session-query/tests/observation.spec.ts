@@ -1188,3 +1188,121 @@ describe('SessionObservationReader trailing window', () => {
     await ctx.fiber.dispose()
   })
 })
+
+describe('SessionObservationReader window requirements and shared loads', () => {
+  it('serves a window whose required keys a checkpoint row proves', async () => {
+    const ctx = await readerContext()
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.sessionProjections.register({
+      key: 'windowPrompts',
+      stateVersion: 1,
+      stateSchema: z.number(),
+      init: () => 0,
+      apply: (state, event) => event.type === 'user/message' ? state + 1 : state,
+      wire: { viewSchema: z.number(), view: state => state },
+    })
+    const meta = header('window-required-proved')
+    const events = conversationLog(300)
+    const store = new Map([[meta.id, { header: meta, events, revision: 'r1' }]])
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
+    ctx.provide('sessionPersistence', stubPersistence(store, counters))
+    const baseSeq = events.length - 500
+    ctx.provide('sessionProjectionCache', {
+      checkpointForRestore: vi.fn().mockReturnValue(checkpointAt(events, baseSeq)),
+      hydratePrepared: (session: Session, log: readonly SessionEvent[]) =>
+        ctx.sessionProjections.hydrate(session, {}, log, SessionLogOffset(0)),
+      backfillPrepared: () => undefined,
+    } as never)
+    const prepare = vi.spyOn(ctx.sessions, 'prepare')
+    const reader = new SessionObservationReader(ctx)
+
+    using observed = await reader.read(meta.id, { window: { requiredKeys: ['windowPrompts'] } })
+
+    // A usable row seeds the requested unit, so the caller's key is exact and
+    // the complete log is never decoded.
+    expect(observed.source).toBe('window')
+    expect(observed.projections?.values.windowPrompts).toBe(promptsThrough(events, events.length - 1))
+    expect(prepare).not.toHaveBeenCalled()
+    expect(counters.read).toBe(0)
+    expect(counters.readTail).toBe(1)
+    await ctx.fiber.dispose()
+  })
+
+  it('falls back to the complete read when the window cannot prove a required key', async () => {
+    const ctx = await readerContext()
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.sessionProjections.register({
+      key: 'windowPrompts',
+      stateVersion: 1,
+      stateSchema: z.number(),
+      init: () => 0,
+      apply: (state, event) => event.type === 'user/message' ? state + 1 : state,
+      wire: { viewSchema: z.number(), view: state => state },
+    })
+    const meta = header('window-required-missing')
+    const events = conversationLog(300)
+    const store = new Map([[meta.id, { header: meta, events, revision: 'r1' }]])
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
+    ctx.provide('sessionPersistence', stubPersistence(store, counters))
+    // No checkpoint row and no window transition: the accumulating unit cannot
+    // answer for the prefix, so the read must not pretend the key is absent.
+    const cache = {
+      checkpointForRestore: vi.fn().mockReturnValue({ rows: {}, floor: SessionLogOffset(0) }),
+      hydratePrepared: (session: Session, log: readonly SessionEvent[]) =>
+        ctx.sessionProjections.hydrate(session, {}, log, SessionLogOffset(0)),
+      backfillPrepared: vi.fn(),
+    }
+    ctx.provide('sessionProjectionCache', cache as never)
+    const prepare = vi.spyOn(ctx.sessions, 'prepare')
+    const reader = new SessionObservationReader(ctx)
+
+    using observed = await reader.read(meta.id, { window: { requiredKeys: ['windowPrompts'] } })
+
+    expect(observed.source).toBe('prepared')
+    expect(observed.projections?.values.windowPrompts).toBe(promptsThrough(events, events.length - 1))
+    expect(prepare).toHaveBeenCalledOnce()
+    expect(counters.read).toBe(1)
+    expect(cache.backfillPrepared).toHaveBeenCalledOnce()
+    await ctx.fiber.dispose()
+  })
+
+  it('shares one complete read between concurrent cold callers of the same revision', async () => {
+    const ctx = await readerContext()
+    const meta = header('window-shared-load')
+    const events = conversationLog(4)
+    const store = new Map([[meta.id, { header: meta, events, revision: 'r1' }]])
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
+    ctx.provide('sessionPersistence', stubPersistence(store, counters))
+    const prepare = vi.spyOn(ctx.sessions, 'prepare')
+    const reader = new SessionObservationReader(ctx)
+
+    using first = await reader.read(meta.id, { projectionMode: 'none' })
+    using second = await reader.read(meta.id, { projectionMode: 'none' })
+
+    // Both callers wait on one decode and lease the same preparation.
+    expect(first.source).toBe('prepared')
+    expect(second.source).toBe('prepared')
+    expect(prepare).toHaveBeenCalledOnce()
+    expect(counters.open).toBe(1)
+    expect(counters.read).toBe(1)
+    expect(second.events).toBe(first.events)
+    await ctx.fiber.dispose()
+  })
+
+  it('starts a fresh shared read after the revision changes', async () => {
+    const ctx = await readerContext()
+    const meta = header('window-shared-revision')
+    const store = new Map([[meta.id, { header: meta, events: conversationLog(2), revision: 'r1' }]])
+    const counters = { stat: 0, open: 0, read: 0, readTail: 0, deferredOpen: 0 }
+    ctx.provide('sessionPersistence', stubPersistence(store, counters))
+    const reader = new SessionObservationReader(ctx)
+
+    using before = await reader.read(meta.id, { projectionMode: 'none' })
+    store.set(meta.id, { header: meta, events: conversationLog(3), revision: 'r2' })
+    using after = await reader.read(meta.id, { projectionMode: 'none' })
+
+    expect(counters.read).toBe(2)
+    expect(after.events.length).toBeGreaterThan(before.events.length)
+    await ctx.fiber.dispose()
+  })
+})

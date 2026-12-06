@@ -6,9 +6,10 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { agentPresetProjectionDefinition } from '@deepseek-ai/dsh-agent-preset-registry'
-import SessionStore, { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import SessionStore, { SESSION_FORMAT_VERSION, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
-import { SessionAlreadyOwnedError } from '@deepseek-ai/dsh-session-persistence'
+import { SessionAlreadyOwnedError, SessionPersistenceRevision } from '@deepseek-ai/dsh-session-persistence'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { SessionObservation } from '@deepseek-ai/dsh-session-query'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -84,6 +85,147 @@ describe('ApiSession identity failures', () => {
 })
 
 describe('ApiSession Agent lookup and recovery', () => {
+  it('resumes a cold Session from a window read when a checkpoint proves the preset', async () => {
+    const { ctx, agents } = await harness()
+    const meta = header('window-resume')
+    const events: SessionEvent[] = []
+    for (let turn = 0; turn < 450; turn++) {
+      events.push({ type: 'turn/start', seq: SessionSeq(events.length), time: events.length + 1, data: { turn } })
+      events.push({ type: 'turn/end', seq: SessionSeq(events.length), time: events.length + 1, data: { turn, reason: { kind: 'completed' } } })
+    }
+    const counters = { read: 0, readTail: 0 }
+    const baseSeq = events.length - 500
+    // Every registered unit needs a row at the window base: fold the prefix once.
+    const checkpointRows = ctx.sessionProjections
+      .restore({}, events.slice(0, baseSeq), SessionLogOffset(0), meta, SessionLogOffset(0))
+      .checkpoint
+    ctx.provide('sessionPersistence', {
+      stat: () => Promise.resolve({ header: meta, revision: SessionPersistenceRevision('r1') }),
+      open: (_id: string, access: string) => Promise.resolve({
+        id: meta.id,
+        header: meta,
+        inheritedEventCount: SessionLogOffset(0),
+        access,
+        read: () => {
+          counters.read += 1
+          return Promise.resolve({ eventState: 'detached', events })
+        },
+        readTail: (maxEvents: number) => {
+          counters.readTail += 1
+          const start = Math.max(0, events.length - maxEvents)
+          return Promise.resolve({
+            eventState: 'detached',
+            events: events.slice(start),
+            logLength: SessionLogOffset(events.length),
+            baseSeq: SessionLogOffset(start),
+          })
+        },
+        append: () => Promise.reject(new Error('read-only test handle')),
+        flush: () => Promise.reject(new Error('read-only test handle')),
+        close: () => Promise.resolve(),
+        [Symbol.asyncDispose]: () => Promise.resolve(),
+      }),
+    } as never)
+    const checkpoint = { ...checkpointRows, agentPreset: { ver: 1, seq: SessionLogOffset(baseSeq), val: 'reviewer' } }
+    ctx.provide('sessionProjectionCache', {
+      checkpointForRestore: () => ({ rows: checkpoint, floor: SessionLogOffset(baseSeq) }),
+      hydratePrepared: (session: never, log: readonly SessionEvent[]) =>
+        ctx.sessionProjections.hydrate(session, {}, log, SessionLogOffset(0)),
+      backfillPrepared: () => undefined,
+    } as never)
+    const resolvedPresets: (string | undefined)[] = []
+    ctx.provide('agentPresets', {
+      resolve: (presetId: string | undefined) => {
+        resolvedPresets.push(presetId)
+        return Promise.resolve({ id: presetId ?? 'standard' })
+      },
+      mount: () => Promise.resolve(),
+    } as never)
+    const resumed = unpublishedAgent(ctx, meta)
+    const resume = vi.spyOn(ctx.agents, 'resume').mockResolvedValue({
+      agent: resumed,
+      dispose: () => Promise.resolve(),
+    })
+    const result = await agents.resolveAgent(meta.id)
+    if ('error' in result) throw new Error(`resume failed: ${String(result.error.message)}`)
+
+    // The resume preflight reads the tail once; the complete log is never
+    // decoded for it, and the preset comes from the checkpoint-seeded window.
+    expect(counters.readTail).toBe(1)
+    expect(counters.read).toBe(0)
+    expect(resolvedPresets).toEqual(['reviewer'])
+    expect(resume).toHaveBeenCalledOnce()
+  })
+
+  it('falls back to the complete read when the window cannot prove the preset', async () => {
+    const { ctx, agents } = await harness()
+    const meta = header('window-resume-unproven')
+    const events: SessionEvent[] = []
+    for (let turn = 0; turn < 450; turn++) {
+      events.push({ type: 'turn/start', seq: SessionSeq(events.length), time: events.length + 1, data: { turn } })
+      events.push({ type: 'turn/end', seq: SessionSeq(events.length), time: events.length + 1, data: { turn, reason: { kind: 'completed' } } })
+    }
+    events.splice(10, 0, { type: 'agent-preset/selected', seq: SessionSeq(10), time: 11, data: { agentPreset: 'prefix-only' } })
+    for (let index = 11; index < events.length; index++) {
+      events[index] = { ...events[index]!, seq: SessionSeq(index) }
+    }
+    const counters = { read: 0, readTail: 0 }
+    ctx.provide('sessionPersistence', {
+      stat: () => Promise.resolve({ header: meta, revision: SessionPersistenceRevision('r1') }),
+      open: (_id: string, access: string) => Promise.resolve({
+        id: meta.id,
+        header: meta,
+        inheritedEventCount: SessionLogOffset(0),
+        access,
+        read: () => {
+          counters.read += 1
+          return Promise.resolve({ eventState: 'detached', events })
+        },
+        readTail: (maxEvents: number) => {
+          counters.readTail += 1
+          const start = Math.max(0, events.length - maxEvents)
+          return Promise.resolve({
+            eventState: 'detached',
+            events: events.slice(start),
+            logLength: SessionLogOffset(events.length),
+            baseSeq: SessionLogOffset(start),
+          })
+        },
+        append: () => Promise.reject(new Error('read-only test handle')),
+        flush: () => Promise.reject(new Error('read-only test handle')),
+        close: () => Promise.resolve(),
+        [Symbol.asyncDispose]: () => Promise.resolve(),
+      }),
+    } as never)
+    ctx.provide('sessionProjectionCache', {
+      checkpointForRestore: () => ({ rows: {}, floor: SessionLogOffset(0) }),
+      hydratePrepared: (session: never, log: readonly SessionEvent[]) =>
+        ctx.sessionProjections.hydrate(session, {}, log, SessionLogOffset(0)),
+      backfillPrepared: () => undefined,
+    } as never)
+    const resolvedPresets: (string | undefined)[] = []
+    ctx.provide('agentPresets', {
+      resolve: (presetId: string | undefined) => {
+        resolvedPresets.push(presetId)
+        return Promise.resolve({ id: presetId ?? 'standard' })
+      },
+      mount: () => Promise.resolve(),
+    } as never)
+    const resumed = unpublishedAgent(ctx, meta)
+    vi.spyOn(ctx.agents, 'resume').mockResolvedValue({ agent: resumed, dispose: () => Promise.resolve() })
+    vi.useFakeTimers()
+
+    const result = await agents.resolveAgent(meta.id)
+    if ('error' in result) throw new Error(`resume failed: ${String(result.error.message)}`)
+
+    // The only recorded preset sits outside the window: the read must decode
+    // the complete log rather than resume under the header's default.
+    expect(counters.readTail).toBe(1)
+    expect(counters.read).toBe(1)
+    expect(resolvedPresets).toEqual(['prefix-only'])
+    vi.useRealTimers()
+  })
+
   it('resumes directly from a retained observation and rejects an invalid observed header', async () => {
     const { ctx, agents } = await harness()
     const meta = header('observed-resume')
