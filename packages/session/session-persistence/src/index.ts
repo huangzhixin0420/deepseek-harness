@@ -130,6 +130,15 @@ export interface SessionPersistenceStatOptions {
 export interface SessionPersistenceListOptions {
   /** Optional cancellation for backend listing work. */
   readonly signal?: AbortSignal
+  /**
+   * Sessions the caller already knows it will discard, so a backend can skip
+   * their storage entirely instead of listing and then filtering them. An
+   * excluded session is absent from the returned snapshots. A backend should
+   * avoid reading an excluded session's artifacts — directory contents,
+   * header, and stat — so excluding a large or remote log costs nothing.
+   * Defaults to excluding nothing; an empty set is equivalent to omitting it.
+   */
+  readonly excludeSessionIds?: ReadonlySet<SessionId>
 }
 
 declare module '@deepseek-ai/cordis' {

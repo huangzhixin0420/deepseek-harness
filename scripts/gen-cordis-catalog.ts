@@ -745,6 +745,7 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
   SessionObservation: 'session-query.md',
   SessionObservationOptions: 'session-query.md',
   SessionRecord: 'session-query.md',
+  SessionListOptions: 'session-query.md',
   SessionResultFilter: 'session-query.md',
   SessionSearchExecContext: 'session-query.md',
   SessionSearchHit: 'session-query.md',

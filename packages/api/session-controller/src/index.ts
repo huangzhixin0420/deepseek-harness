@@ -275,14 +275,15 @@ export class SessionController extends TypertRemoteService {
   }
 
   /**
-   * Read all visible Session rows without resuming an Agent.
-   * @param _request - reserved empty list request.
+   * Read all visible Session rows without resuming an Agent. Archived Sessions
+   * are hidden unless the caller asks for the archive view.
+   * @param _request - optional archive admission for the archive browser.
    * @param signal - cancellation for persistence reads and summary generation.
    * @returns visible Session summaries ordered by activity.
    */
   @Remote('list')
   async list(_request: SessionListRequest, signal: AbortSignal): Promise<SessionListValue> {
-    const items = await this.listState.list(signal)
+    const items = await this.listState.list(signal, _request.includeArchived)
     return { items: items.filter(item => this.ctx.remoteAccess.allows({ kind: 'session', id: item.sessionId })) }
   }
 
@@ -290,13 +291,13 @@ export class SessionController extends TypertRemoteService {
    * Search visible Session content without resuming an Agent. A non-owner
    * receives only the hits whose Session `allows()` admits; `hasMore`
    * describes the bounded result before that filtering.
-   * @param request - literal message-content query.
+   * @param request - literal message-content query and archive admission.
    * @param signal - cancellation for list and search reads.
    * @returns authorized bounded Session search results.
    */
   @Remote('search')
   async search(request: SessionSearchRequest, signal: AbortSignal): Promise<SessionSearchValue> {
-    const result = await this.listState.search(request.query, signal)
+    const result = await this.listState.search(request.query, signal, request.includeArchived)
     return { ...result, items: result.items.filter(item => this.ctx.remoteAccess.allows({ kind: 'session', id: item.sessionId })) }
   }
 

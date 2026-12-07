@@ -249,8 +249,37 @@ export interface SessionSearchExecContext {
   signal?: AbortSignal
 }
 
+/**
+ * Archive admission for one corpus listing, trace, or search.
+ *
+ * A caller that knows which Sessions are archived passes them as
+ * `excludeSessionIds`; the read then behaves as if those Sessions did not
+ * exist. Passing neither field keeps the unfiltered legacy corpus, and
+ * `includeArchived` restores that legacy corpus explicitly for an archive
+ * browser that shares one admission source with ordinary reads.
+ */
+export interface SessionArchiveFilter {
+  /**
+   * Sessions this read treats as absent, normally the caller's archived set.
+   * A conforming backend skips their stored artifacts entirely while listing,
+   * so excluding them costs nothing, and they never appear in results.
+   */
+  readonly excludeSessionIds?: readonly SessionId[] | ReadonlySet<SessionId>
+  /**
+   * Read every Session and ignore {@link excludeSessionIds} (the archive UI's
+   * view). Defaults to `false`; omitting both fields is the unfiltered read.
+   */
+  readonly includeArchived?: boolean
+}
+
+/** Options for one logical-corpus listing. */
+export interface SessionListOptions extends SessionArchiveFilter {
+  /** Optional cancellation for persistence listing. */
+  readonly signal?: AbortSignal
+}
+
 /** Cross-session full-text search request. */
-export interface SessionSearchRequest {
+export interface SessionSearchRequest extends SessionArchiveFilter {
   /** Full-text query interpreted as data, never executable FTS syntax. */
   query: string
   /** Logical-session predicates applied before event ranking. */
@@ -264,7 +293,7 @@ export interface SessionSearchRequest {
 }
 
 /** Within-session full-text search request. */
-export interface SessionEventSearchRequest {
+export interface SessionEventSearchRequest extends SessionArchiveFilter {
   /** Session whose live-preferred logical log is searched. */
   sessionId: SessionId
   /** Full-text query interpreted as data, never executable FTS syntax. */

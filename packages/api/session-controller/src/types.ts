@@ -246,6 +246,11 @@ export interface SkillListValue {
 /** Session list request. */
 export interface SessionListRequest {
   readonly cursor?: string
+  /**
+   * Read archived Sessions too (the archive browser's view). An ordinary list
+   * omits them, both from persistence work and from returned rows.
+   */
+  readonly includeArchived?: boolean
 }
 
 /** Session list response value. */
@@ -256,6 +261,11 @@ export interface SessionListValue {
 /** Session search request. */
 export interface SessionSearchRequest {
   readonly query: string
+  /**
+   * Search archived Sessions too (the archive browser's view). An ordinary
+   * search omits them, both from the indexed listing and from returned hits.
+   */
+  readonly includeArchived?: boolean
 }
 
 /** Session search response value. */

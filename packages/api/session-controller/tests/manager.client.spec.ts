@@ -551,6 +551,40 @@ describe('list lifecycle', () => {
     expect(snapshot.items.map(i => i.sessionId)).toEqual([S2, S1])
   })
 
+  it('reads archived rows only under the archive admission and repeats that choice on reconnect', async ({ mock, remote }) => {
+    remote.session.list.mockResolvedValue(ok({ items: [summary(S1)] }))
+    const manager = makeManager(mock, remote)
+    try {
+      await manager.refreshList()
+      expect(remote.session.list).toHaveBeenLastCalledWith({})
+      await manager.refreshList(true)
+      expect(remote.session.list).toHaveBeenLastCalledWith({ includeArchived: true })
+
+      manager.handleConnected()
+      await vi.waitFor(() => { expect(remote.session.list).toHaveBeenCalledTimes(3) })
+      expect(remote.session.list).toHaveBeenLastCalledWith({ includeArchived: true })
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('re-reads a superseded admission instead of sharing the in-flight ordinary pull', async ({ mock, remote }) => {
+    const gate = Promise.withResolvers<Awaited<ReturnType<typeof remote.session.list>>>()
+    remote.session.list.mockReturnValueOnce(gate.promise)
+    const manager = makeManager(mock, remote)
+    try {
+      const ordinary = manager.refreshList()
+      const archived = manager.refreshList(true)
+      remote.session.list.mockResolvedValueOnce(ok({ items: [summary(S1)] }))
+      gate.resolve(ok({ items: [summary(S1)] }))
+      await Promise.all([ordinary, archived])
+      expect(remote.session.list.mock.calls.map(([request]) => request))
+        .toEqual([{}, { includeArchived: true }])
+    } finally {
+      await manager.dispose()
+    }
+  })
+
   it('replays incremental frames over hydration and never batch-reorders established ids', async ({ mock, remote }) => {
     const first = Promise.withResolvers<Awaited<ReturnType<typeof remote.session.list>>>()
     remote.session.list.mockReturnValue(first.promise)
@@ -718,6 +752,19 @@ describe('search', () => {
       },
     })
     expect(remote.session.search).toHaveBeenCalledExactlyOnceWith({ query: 'exact phrase' }, signal)
+  })
+
+  it('forwards the archive admission so the archive view can render its hits', async ({ mock, remote }) => {
+    remote.session.search.mockResolvedValue(ok({ items: [], hasMore: false }))
+    const manager = makeManager(mock, remote)
+    const signal = new AbortController().signal
+
+    await manager.search('archived phrase', signal, true)
+
+    expect(remote.session.search).toHaveBeenCalledExactlyOnceWith(
+      { query: 'archived phrase', includeArchived: true },
+      signal,
+    )
   })
 
   it('preserves business errors and propagates a non-Remote throw', async ({ mock, remote }) => {

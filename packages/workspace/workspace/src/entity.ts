@@ -40,7 +40,9 @@ export interface WorkspaceEntityHost {
 
   /**
    * Validate an already-accounted session, preserving ownership when its fully
-   * qualified cwd cannot resolve because a path component is missing.
+   * qualified cwd cannot resolve because a path component is missing, and when
+   * the session is archived — archival invalidates the header and cwd index, so
+   * only the recorded slot and the durable archive set remain.
    * @param id - Session already present in this workspace's candidate account.
    * @param path - Workspace's stored canonical directory.
    * @returns whether the candidate remains a member.

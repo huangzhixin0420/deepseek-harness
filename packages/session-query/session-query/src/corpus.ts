@@ -3,7 +3,10 @@
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import type { Session, SessionEvent, SessionHeader, SessionId , SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type SessionPersistence from '@deepseek-ai/dsh-session-persistence'
-import type { SessionPersistenceSnapshot } from '@deepseek-ai/dsh-session-persistence'
+import type {
+  SessionPersistenceListOptions,
+  SessionPersistenceSnapshot,
+} from '@deepseek-ai/dsh-session-persistence'
 import type { SessionRecord } from './types.ts'
 import { SessionQueryError } from './config.ts'
 import { readColdSessionLog, type ColdSessionLog } from './cold-read.ts'
@@ -32,6 +35,14 @@ export type LogicalProjectionResult<Value> =
   | { sessionId: SessionId; status: 'fulfilled'; value: Value }
   | { sessionId: SessionId; status: 'rejected'; reason: unknown }
 
+/** Cancellation and archive exclusion for one corpus listing. */
+export interface CorpusListOptions {
+  /** Optional cancellation for persistence listing. */
+  readonly signal?: AbortSignal
+  /** Sessions this listing treats as absent. */
+  readonly excludeSessionIds?: ReadonlySet<SessionId>
+}
+
 /** Resolves a live-preferred corpus against the persistence service mounted now. */
 export class SessionCorpus {
   private _persistence: SessionPersistence | undefined
@@ -55,17 +66,27 @@ export class SessionCorpus {
   }
 
   /**
-   * List the complete logical corpus with live precedence and cloned headers.
-   * @param signal - optional cancellation for persistence listing.
+   * List the logical corpus with live precedence and cloned headers.
+   *
+   * Archive exclusions reach the persistence listing itself, so a conforming
+   * backend skips an excluded Session's storage instead of listing and
+   * discarding it; the same ids are dropped from the live corpus, and the
+   * defensive filter keeps a backend that ignores the option from leaking
+   * them into the returned records.
+   * @param options - cancellation and Sessions this listing treats as absent.
    * @returns records in deterministic newest-first order.
    */
-  async listSessions(signal?: AbortSignal): Promise<SessionRecord[]> {
+  async listSessions(options: CorpusListOptions = {}): Promise<SessionRecord[]> {
+    const { signal, excludeSessionIds } = options
     signal?.throwIfAborted()
     const persistence = this._persistence
-    const persisted = persistence === undefined ? [] : await listPersisted(persistence, signal)
+    const persisted = persistence === undefined
+      ? []
+      : await listPersisted(persistence, signal, excludeSessionIds)
     signal?.throwIfAborted()
     const records = new Map<SessionId, SessionRecord>()
     for (const { header, formatStatus } of persisted) {
+      if (isExcluded(excludeSessionIds, header.id)) continue
       records.set(header.id, {
         header: structuredClone(header),
         live: false,
@@ -74,6 +95,7 @@ export class SessionCorpus {
       })
     }
     for (const session of this._ctx.sessions.list()) {
+      if (isExcluded(excludeSessionIds, session.id)) continue
       const durable = records.get(session.id)
       if (durable !== undefined) assertSessionHeadersCompatible(session.header, durable.header)
       records.set(session.id, {
@@ -264,9 +286,16 @@ function orderedResults<Value>(
 async function listPersisted(
   persistence: SessionPersistence,
   signal?: AbortSignal,
+  excludeSessionIds?: ReadonlySet<SessionId>,
 ): Promise<readonly SessionPersistenceSnapshot[]> {
+  const options: SessionPersistenceListOptions = {
+    ...signal === undefined ? {} : { signal },
+    ...excludeSessionIds === undefined || excludeSessionIds.size === 0
+      ? {}
+      : { excludeSessionIds },
+  }
   try {
-    return await persistence.list(signal === undefined ? undefined : { signal })
+    return await persistence.list(options)
   } catch (error: unknown) {
     if (signal?.aborted) signal.throwIfAborted()
     throw new SessionQueryError(
@@ -312,6 +341,11 @@ function snapshotLive(session: Session): LogicalSession {
 
 function compareSessions(a: SessionRecord, b: SessionRecord): number {
   return b.header.createdAt - a.header.createdAt || a.header.id.localeCompare(b.header.id)
+}
+
+/** Whether this listing hides the given Session. */
+function isExcluded(excludeSessionIds: ReadonlySet<SessionId> | undefined, sessionId: SessionId): boolean {
+  return excludeSessionIds?.has(sessionId) === true
 }
 
 function notFound(sessionId: SessionId): SessionQueryError {

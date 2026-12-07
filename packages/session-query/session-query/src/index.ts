@@ -26,6 +26,7 @@ import type {
   SessionEventTraceRequest,
   SessionEventWindow,
   SessionLineageTrace,
+  SessionListOptions,
   SessionLogSnapshot,
   SessionRecord,
   SessionResultFilter,
@@ -45,7 +46,7 @@ import {
   SessionQueryError,
   type Config,
 } from './config.ts'
-import { SessionCorpus } from './corpus.ts'
+import { SessionCorpus, type CorpusListOptions } from './corpus.ts'
 import {
   SessionObservationReader,
   type SessionObservation,
@@ -57,6 +58,7 @@ import {
   filterSessionResults,
   materializeSessionEventResultFilters,
   materializeSessionResultFilters,
+  resolveExcludedSessionIds,
 } from './filters.ts'
 import * as tracing from './tracing.ts'
 
@@ -79,8 +81,10 @@ export {
   compileSessionTextFilter,
   filterSessionEventDocuments,
   filterSessionResults,
+  materializeExcludedSessionIds,
   materializeSessionEventResultFilters,
   materializeSessionResultFilters,
+  resolveExcludedSessionIds,
 } from './filters.ts'
 export { assertSessionHeadersCompatible } from './sources.ts'
 export type { SessionObservation, SessionObservationOptions } from './observation.ts'
@@ -189,12 +193,16 @@ export abstract class SessionQueryEngine extends Service {
   ): Promise<SessionEventSearchPage>
 
   /**
-   * List the complete logical corpus using live-preferred records.
-   * @param signal - optional cancellation for persistence listing.
+   * List the logical corpus using live-preferred records.
+   *
+   * The positional form stays supported for existing callers. Archive
+   * admission (`excludeSessionIds`/`includeArchived`) is optional: without
+   * it, the listing keeps its unfiltered legacy corpus.
+   * @param options - optional cancellation, or listing options with archive admission.
    * @returns deterministic newest-first cloned session records.
    */
-  listSessions(signal?: AbortSignal): Promise<SessionRecord[]> {
-    return this._corpus.listSessions(signal)
+  async listSessions(options?: AbortSignal | SessionListOptions): Promise<SessionRecord[]> {
+    return this._corpus.listSessions(resolveListOptions(options))
   }
 
   /**
@@ -220,17 +228,20 @@ export abstract class SessionQueryEngine extends Service {
   }
 
   /**
-   * Filter the complete logical corpus with provider-independent predicates.
+   * Filter the logical corpus with provider-independent predicates.
+   *
+   * The second argument accepts the legacy positional cancellation signal or
+   * {@link SessionListOptions} carrying archive admission.
    * @param filters - ANDed session metadata and availability clauses.
-   * @param signal - optional cancellation for persistence listing.
+   * @param options - optional cancellation, or listing options with archive admission.
    * @returns matching cloned records in deterministic newest-first order.
    */
   async filterSessions(
     filters: readonly SessionResultFilter[],
-    signal?: AbortSignal,
+    options?: AbortSignal | SessionListOptions,
   ): Promise<SessionRecord[]> {
     const ownedFilters = materializeSessionResultFilters(filters)
-    return this._filterSessions(ownedFilters, signal)
+    return this._filterSessions(ownedFilters, resolveListOptions(options))
   }
 
   /**
@@ -309,9 +320,9 @@ export abstract class SessionQueryEngine extends Service {
 
   private async _filterSessions(
     filters: readonly SessionResultFilter[],
-    signal?: AbortSignal,
+    options: CorpusListOptions,
   ): Promise<SessionRecord[]> {
-    return filterSessionResults(await this._corpus.listSessions(signal), filters)
+    return filterSessionResults(await this._corpus.listSessions(options), filters)
   }
 
   private async _filterEvents(
@@ -347,7 +358,7 @@ export abstract class SessionQueryEngine extends Service {
    * @throws when corpus resolution fails, the target is absent, or its known ancestry cycles.
    */
   async traceSession(sessionId: SessionId, signal?: AbortSignal): Promise<SessionLineageTrace> {
-    const records = await this._corpus.listSessions(signal)
+    const records = await this._corpus.listSessions(signal === undefined ? {} : { signal })
     signal?.throwIfAborted()
     return tracing.traceSession(records, sessionId)
   }
@@ -425,6 +436,44 @@ export abstract class SessionQueryEngine extends Service {
     }
     return value
   }
+}
+
+/**
+ * Resolve the public listing argument into cancellation and archive exclusion.
+ * A positional `AbortSignal` is the legacy form; it never filters archives.
+ * @param options - omitted, a positional cancellation signal, or listing options.
+ * @returns validated cancellation and the ids this listing hides.
+ */
+function resolveListOptions(
+  options: AbortSignal | SessionListOptions | undefined,
+): CorpusListOptions {
+  if (options === undefined) return { excludeSessionIds: new Set() }
+  if (isAbortSignal(options)) return { signal: options, excludeSessionIds: new Set() }
+  const listing: unknown = options
+  if (typeof listing !== 'object' || listing === null) {
+    throw new SessionQueryError(
+      'session listing options must be an object or an AbortSignal',
+      'SESSION_QUERY_INVALID_FILTER',
+    )
+  }
+  if (options.signal !== undefined && !isAbortSignal(options.signal)) {
+    throw new SessionQueryError(
+      'session listing signal must be an AbortSignal',
+      'SESSION_QUERY_INVALID_FILTER',
+    )
+  }
+  return {
+    ...options.signal === undefined ? {} : { signal: options.signal },
+    excludeSessionIds: resolveExcludedSessionIds(options),
+  }
+}
+
+/** Whether a listing argument is the legacy positional cancellation signal. */
+function isAbortSignal(value: unknown): value is AbortSignal {
+  return typeof value === 'object'
+    && value !== null
+    && 'aborted' in value
+    && typeof (value as AbortSignal).addEventListener === 'function'
 }
 
 export default SessionQueryEngine

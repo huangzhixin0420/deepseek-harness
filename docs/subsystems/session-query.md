@@ -416,11 +416,15 @@ abstract searchSessions( request: SessionSearchRequest, exec?: SessionSearchExec
 abstract searchEvents( request: SessionEventSearchRequest, exec?: SessionSearchExecContext, ): Promise<SessionEventSearchPage>
 
 /**
- * List the complete logical corpus using live-preferred records.
- * @param signal - optional cancellation for persistence listing.
+ * List the logical corpus using live-preferred records.
+ *
+ * The positional form stays supported for existing callers. Archive
+ * admission (`excludeSessionIds`/`includeArchived`) is optional: without
+ * it, the listing keeps its unfiltered legacy corpus.
+ * @param options - optional cancellation, or listing options with archive admission.
  * @returns deterministic newest-first cloned session records.
  */
-listSessions(signal?: AbortSignal): Promise<SessionRecord[]>
+async listSessions(options?: AbortSignal | SessionListOptions): Promise<SessionRecord[]>
 
 /**
  * Read and replay-validate one complete logical session log without making it live.
@@ -431,12 +435,15 @@ listSessions(signal?: AbortSignal): Promise<SessionRecord[]>
 async readSession(sessionId: SessionId): Promise<SessionLogSnapshot>
 
 /**
- * Filter the complete logical corpus with provider-independent predicates.
+ * Filter the logical corpus with provider-independent predicates.
+ *
+ * The second argument accepts the legacy positional cancellation signal or
+ * {@link SessionListOptions} carrying archive admission.
  * @param filters - ANDed session metadata and availability clauses.
- * @param signal - optional cancellation for persistence listing.
+ * @param options - optional cancellation, or listing options with archive admission.
  * @returns matching cloned records in deterministic newest-first order.
  */
-async filterSessions( filters: readonly SessionResultFilter[], signal?: AbortSignal, ): Promise<SessionRecord[]>
+async filterSessions( filters: readonly SessionResultFilter[], options?: AbortSignal | SessionListOptions, ): Promise<SessionRecord[]>
 
 /**
  * Fold the latest log-backed title from one live-preferred logical session.

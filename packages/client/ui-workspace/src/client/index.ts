@@ -50,6 +50,7 @@ import {
 import { createWorkspaceShortcutControls, installWorkspaceShortcuts } from './shortcuts.ts'
 import { UiWorkspaceService } from './navigation.ts'
 import { createWorkspaceViewStore } from './stores.ts'
+import type { ArchivedFilter } from './tree.ts'
 import { WorkspaceBrowser } from './rows/WorkspaceBrowser.tsx'
 import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from './session-actions/ArchiveSession.tsx'
 import { derive } from './session-actions/derived.ts'
@@ -167,6 +168,27 @@ export function apply(ctx: Context, config: Config = Config({})): void {
   const viewHandle = createWorkspaceViewStore()
   const viewInstance = viewHandle.create()
   const viewStore: typeof viewHandle = { ...viewHandle, create: () => viewInstance }
+  // The Host omits archived Sessions from an ordinary list on purpose, so the
+  // archive view must ask for them; the reverse switch asks for the ordinary
+  // view again, dropping the previously admitted rows from the snapshot. The
+  // choice is repeated on reconnect by the Session service.
+  ctx.effect(() => {
+    const currentAdmission = (): boolean =>
+      (viewInstance.getSnapshot().archivedFilter ?? 'default') !== 'default'
+    let admitsArchived = currentAdmission()
+    const refreshAdmission = (next: boolean): void => {
+      sessions.refresh(next).catch((reason: unknown) => {
+        console.warn('session list admission refresh rejected:', reason)
+      })
+    }
+    if (admitsArchived) refreshAdmission(true)
+    return viewInstance.subscribe(() => {
+      const next = currentAdmission()
+      if (next === admitsArchived) return
+      admitsArchived = next
+      refreshAdmission(next)
+    })
+  }, 'ui-workspace: archived row admission')
   const rowToast = createSnapshotStore<RowToastState | null>(null)
   let toastSeq = 0
   const notify = (toast: RowToast): void => { rowToast.set({ ...toast, seq: ++toastSeq }) }
@@ -186,7 +208,12 @@ export function apply(ctx: Context, config: Config = Config({})): void {
   const shortcutControls = createWorkspaceShortcutControls()
 
   const searchSessions: WorkspaceBrowserInjected['searchSessions'] = async (query, signal) => {
-    const result = await sessions.search(query, signal)
+    // The archive view searches the same corpus its list admitted; without the
+    // matching admission the archive's hits would have no snapshot row to render.
+    const archivedFilter: ArchivedFilter = viewInstance.getSnapshot().archivedFilter ?? 'default'
+    const result = archivedFilter === 'default'
+      ? await sessions.search(query, signal)
+      : await sessions.search(query, signal, true)
     if (!result.ok) throw new Error(result.error.message)
     return result.value
   }

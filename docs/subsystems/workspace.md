@@ -586,6 +586,9 @@ insertBefore(id: WorkspaceId, beforeId?: WorkspaceId): Promise<readonly Workspac
 /**
  * Archive one session durably. The session must exist (live or in session
  * persistence); its workspace accounting — or lack of one — is irrelevant.
+ * The archive write also drops the session's in-memory header and
+ * canonical-cwd index, so later listings and validations never look at an
+ * archived header again.
  * Without `stopActivity` the session must also be inactive: the
  * `workspace/session-activity` waterfall is asked once, and any reported
  * activity rejects with {@link WorkspaceActiveSessionError} before anything
@@ -604,8 +607,10 @@ archiveSession(sessionId: SessionId, options: ArchiveSessionOptions = {}): Promi
 
 /**
  * Unarchive one session durably by dropping it from the registry-global
- * archive set; the accounting slot was never touched, so the session
- * returns to its recorded position. Unarchiving runs no session-existence
+ * archive set, then reads that one session's stored header and refills the
+ * in-memory header and canonical-cwd index; the accounting slot was never
+ * touched, so the session returns to its recorded position immediately.
+ * Unarchiving runs no session-existence
  * check because removing an id cannot introduce an unknown one, so an
  * entry whose session is gone still resolves. An id that is not archived
  * resolves without writing.

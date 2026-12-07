@@ -1,6 +1,8 @@
 /** Pure provider-independent predicates for logical sessions and event text. */
 
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {
+  SessionArchiveFilter,
   SessionEventResultFilter,
   SessionEventSearchDocument,
   SessionRecord,
@@ -35,6 +37,48 @@ export function filterSessionEventDocuments<T extends SessionEventSearchDocument
 ): T[] {
   const predicates = filters.map(eventPredicate)
   return documents.filter(document => predicates.every(predicate => predicate(document)))
+}
+
+/**
+ * Resolve one archive admission to the Sessions this read hides.
+ *
+ * An `includeArchived` read admits the complete corpus, so it hides nothing
+ * and the exclusion is not even inspected.
+ * @param filter - admission fields from a listing option or search request.
+ * @returns detached ids to hide; empty when nothing is archived or archives are included.
+ */
+export function resolveExcludedSessionIds(
+  filter: SessionArchiveFilter | undefined,
+): ReadonlySet<SessionId> {
+  if (filter === undefined) return new Set()
+  const admission: unknown = filter
+  if (typeof admission !== 'object' || admission === null) {
+    throw invalidFilter('archive admission must be an object')
+  }
+  if (filter.includeArchived !== undefined && typeof filter.includeArchived !== 'boolean') {
+    throw invalidFilter('archive admission includeArchived must be a boolean')
+  }
+  if (filter.includeArchived === true) return new Set()
+  return materializeExcludedSessionIds(filter.excludeSessionIds)
+}
+
+/**
+ * Copy and validate archive exclusions before an asynchronous boundary.
+ * @param excludeSessionIds - caller-owned ids as an array or a set.
+ * @returns detached set of the ids to hide.
+ */
+export function materializeExcludedSessionIds(
+  excludeSessionIds: readonly SessionId[] | ReadonlySet<SessionId> | undefined,
+): Set<SessionId> {
+  if (excludeSessionIds === undefined) return new Set()
+  if (typeof excludeSessionIds === 'string' || !isRuntimeIterable(excludeSessionIds)) {
+    throw invalidFilter('excludeSessionIds must be an array or Set of session ids')
+  }
+  const ids = [...excludeSessionIds]
+  if (ids.some(id => typeof id !== 'string')) {
+    throw invalidFilter('excludeSessionIds must contain only session ids')
+  }
+  return new Set(ids)
 }
 
 /**
@@ -240,4 +284,8 @@ function invalidFilter(detail: string): SessionQueryError {
 
 function isRuntimeArray(value: unknown): boolean {
   return Array.isArray(value)
+}
+
+function isRuntimeIterable(value: unknown): value is Iterable<unknown> {
+  return typeof (value as Partial<Iterable<unknown>> | null)?.[Symbol.iterator] === 'function'
 }

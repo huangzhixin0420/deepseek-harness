@@ -10,6 +10,7 @@ import type { ProjectionHandle, ProjectionSnapshot } from '@deepseek-ai/dsh-sess
 import type {} from '@deepseek-ai/dsh-session-projection-cache'
 import { SessionQueryError, type SessionRecord, type SessionSearchCursor } from '@deepseek-ai/dsh-session-query'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import type {} from '@deepseek-ai/dsh-workspace'
 import { z } from 'zod'
 import {
   SESSION_SEARCH_RESULT_LIMIT,
@@ -78,6 +79,10 @@ export function truncateUnicodeCodePoints(value: string, maximum: number): strin
 export class ApiSessionList {
   private listMetadata!: ProjectionHandle<SessionListMetadata>
 
+  private archivedSource: readonly SessionId[] | undefined
+
+  private archivedLookup: ReadonlySet<SessionId> = new Set()
+
   /**
    * @param ctx - Host context carrying Session, query, persistence, and projection services.
    * @param workSliceMs - Resolved positive integral list-work budget in milliseconds.
@@ -141,18 +146,29 @@ export class ApiSessionList {
 
   /**
    * Read every visible attached and persisted Session without activating an Agent.
+   * Ordinary reads hand the registry's archived ids to persistence so archived
+   * Sessions cost no listing work; rows already read are re-checked against the
+   * current archive set, because archiving one does not evict its live Session.
    * @param signal - optional cancellation for persistence reads and summary generation.
+   * @param includeArchived - read the archive view's complete legacy corpus instead.
    * @returns visible Session summaries ordered by activity.
    */
-  async list(signal?: AbortSignal): Promise<SessionSummary[]> {
+  async list(signal?: AbortSignal, includeArchived?: boolean): Promise<SessionSummary[]> {
     signal?.throwIfAborted()
-    const records = await this.ctx.sessionQuery.listSessions(signal)
+    const excluded = this.hiddenSessions(includeArchived)
+    const records = excluded.size === 0
+      ? await this.ctx.sessionQuery.listSessions(signal)
+      : await this.ctx.sessionQuery.listSessions({
+        ...(signal === undefined ? {} : { signal }),
+        excludeSessionIds: excluded,
+      })
     signal?.throwIfAborted()
     const items: SessionSummary[] = []
     const cold: SessionRecord[] = []
     let yieldDeadline = performance.now() + this.workSliceMs
     for (const record of records) {
       signal?.throwIfAborted()
+      if (this.isArchived(record.header.id, includeArchived)) continue
       const live = this.ctx.sessions.get(record.header.id)
       if (live !== undefined) {
         items.push(this.summaryFor(live))
@@ -199,9 +215,10 @@ export class ApiSessionList {
    * Search current visible message content without activating any matching Session.
    * @param query - literal message-content query.
    * @param signal - cancellation for list and search reads.
+   * @param includeArchived - search the archive view's complete legacy corpus instead.
    * @returns authorized bounded Session search results.
    */
-  async search(query: string, signal: AbortSignal): Promise<SessionSearchValue> {
+  async search(query: string, signal: AbortSignal, includeArchived?: boolean): Promise<SessionSearchValue> {
     const normalizedQuery = normalizeSearchQuery(query)
     signal.throwIfAborted()
     const provider = this.ctx.get('sessionQuery')
@@ -213,10 +230,14 @@ export class ApiSessionList {
       )
     }
     try {
-      const visible = await provider.listSessions(signal)
+      const excluded = this.hiddenSessions(includeArchived)
+      const visible = excluded.size === 0
+        ? await provider.listSessions(signal)
+        : await provider.listSessions({ signal, excludeSessionIds: excluded })
       signal.throwIfAborted()
       const visibleIds = new Set(visible
         .filter(record => record.header.cwd !== undefined)
+        .filter(record => !this.isArchived(record.header.id, includeArchived))
         .map(record => record.header.id))
       if (visibleIds.size === 0) return { items: [], hasMore: false }
       const authorized: SessionSearchItem[] = []
@@ -242,6 +263,7 @@ export class ApiSessionList {
               { kind: 'surface', values: ['current'] },
             ],
             limit: requestedLimit,
+            ...(excluded.size === 0 ? {} : { excludeSessionIds: excluded }),
             ...(requestedCursor === undefined ? {} : { cursor: requestedCursor }),
           }, { signal })
           signal.throwIfAborted()
@@ -271,6 +293,7 @@ export class ApiSessionList {
         for (const hit of page.items) {
           if (authorized.length > SESSION_SEARCH_RESULT_LIMIT) continue
           if (!visibleIds.has(hit.header.id)
+            || this.isArchived(hit.header.id, includeArchived)
             || hit.bestMatch.sessionId !== hit.header.id
             || hit.bestMatch.surface !== 'current'
             || !MESSAGE_TYPES.has(hit.bestMatch.type)
@@ -301,6 +324,29 @@ export class ApiSessionList {
       }
       throw new RemoteError('gateway/internal', `session search failed: ${String(error)}`, {})
     }
+  }
+
+  /** Sessions one ordinary read hides; the archive view explicitly hides none. */
+  private hiddenSessions(includeArchived: boolean | undefined): ReadonlySet<SessionId> {
+    return includeArchived === true ? new Set() : this.archivedIds()
+  }
+
+  /** Whether one row must stay hidden: archived now, under an ordinary read. */
+  private isArchived(sessionId: SessionId, includeArchived: boolean | undefined): boolean {
+    return includeArchived !== true && this.archivedIds().has(sessionId)
+  }
+
+  /**
+   * Archived Sessions as one identity set, rebuilt only when the registry
+   * publishes a new archived list (each archive or restore does).
+   */
+  private archivedIds(): ReadonlySet<SessionId> {
+    const ids = this.ctx.get('workspaceRegistry')?.archivedSessionIds ?? []
+    if (ids !== this.archivedSource) {
+      this.archivedSource = ids
+      this.archivedLookup = new Set(ids)
+    }
+    return this.archivedLookup
   }
 
   private projectionsFor(

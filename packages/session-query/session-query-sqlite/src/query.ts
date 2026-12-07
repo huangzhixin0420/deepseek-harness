@@ -4,7 +4,9 @@ import {
   SessionQueryError,
   materializeSessionEventResultFilters,
   materializeSessionResultFilters,
+  resolveExcludedSessionIds,
 } from '@deepseek-ai/dsh-session-query'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {
   SessionAvailability,
   SessionEventMetadataFilter,
@@ -70,6 +72,12 @@ export interface NormalizedSessionRequest {
   eventFilters: readonly SessionEventMetadataFilter[]
   limit: number
   cursor?: SessionSearchCursor
+  /**
+   * Archived Sessions this search treats as absent. Absent when the search
+   * hides nothing, which keeps unfiltered cursors and request identities
+   * byte-identical to the pre-admission contract.
+   */
+  excludeSessionIds?: ReadonlySet<SessionId>
 }
 
 /** Normalized within-session request. */
@@ -79,6 +87,8 @@ export interface NormalizedEventRequest {
   filters: readonly SessionEventMetadataFilter[]
   limit: number
   cursor?: SessionSearchCursor
+  /** Archived Sessions this search treats as absent; see {@link NormalizedSessionRequest.excludeSessionIds}. */
+  excludeSessionIds?: ReadonlySet<SessionId>
 }
 
 /** Parameterized SQL predicate fragment. */
@@ -104,12 +114,14 @@ export function normalizeSessionRequest(
   const sessionFilters = materializeSessionResultFilters(request.sessionFilters ?? [])
   const eventFilters = materializeMetadataFilters(request.eventFilters ?? [])
   const cursor = materializeCursor(request.cursor)
+  const excludeSessionIds = resolveExcludedSessionIds(request)
   return {
     query: normalizeQuery(request.query),
     sessionFilters,
     eventFilters,
     limit: normalizeLimit(request.limit, limits),
     ...cursor === undefined ? {} : { cursor },
+    ...excludeSessionIds.size === 0 ? {} : { excludeSessionIds },
   }
 }
 
@@ -128,12 +140,14 @@ export function normalizeEventRequest(
   }
   const filters = materializeMetadataFilters(request.filters ?? [])
   const cursor = materializeCursor(request.cursor)
+  const excludeSessionIds = resolveExcludedSessionIds(request)
   return {
     sessionId: request.sessionId,
     query: normalizeQuery(request.query),
     filters,
     limit: normalizeLimit(request.limit, limits),
     ...cursor === undefined ? {} : { cursor },
+    ...excludeSessionIds.size === 0 ? {} : { excludeSessionIds },
   }
 }
 
@@ -238,6 +252,11 @@ export function sanitizeFtsText(text: string): string {
 
 /**
  * Build the stable normalized request identity stored in opaque cursors.
+ *
+ * Archive admission is deliberately not part of this identity: it is not a
+ * predicate but an index-generation concern, so any exclusion that changes
+ * the indexed corpus advances the generation and invalidates stale cursors
+ * through the existing generation check.
  * @param request - normalized request whose filter ordering is canonicalized.
  * @returns deterministic JSON identity for cursor binding.
  */

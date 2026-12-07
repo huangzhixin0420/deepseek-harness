@@ -12,6 +12,7 @@ import z from '@deepseek-ai/schemastery'
 import type { Session, SessionEvent, SessionHeader, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type SessionPersistence from '@deepseek-ai/dsh-session-persistence'
 import type {
+  SessionPersistenceListOptions,
   SessionPersistenceRevision,
   SessionPersistenceSnapshot,
 } from '@deepseek-ai/dsh-session-persistence'
@@ -84,6 +85,9 @@ export const SESSION_QUERY_SQLITE_SNIPPET_CHARS = 240
 
 // One transient source change gets a retry; repeated churn fails rather than monopolizing the queue.
 const STABLE_OBSERVATION_ATTEMPTS = 2
+
+// Unfiltered reads share one immutable admission so the SQLite path pays nothing for archive support.
+const NO_EXCLUDED_SESSIONS: ReadonlySet<SessionId> = new Set()
 
 /** SQLite module/handle opening phase; `never` disables full-text search entirely. */
 export type OpenAt = 'startup' | 'first-search' | 'never'
@@ -274,7 +278,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
     const signal = exec?.signal
     return this._serialized(signal, async () => {
       await this._ensureReady(signal)
-      const persistenceBinding = await this._reconcile(signal)
+      const persistenceBinding = await this._reconcile(signal, normalized.excludeSessionIds)
       assertNotAborted(signal)
       const generation = String(this._globalGeneration)
       const fingerprint = requestFingerprint(normalized)
@@ -302,7 +306,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
     const signal = exec?.signal
     return this._serialized(signal, async () => {
       await this._ensureReady(signal)
-      const persistenceBinding = await this._reconcile(signal)
+      const persistenceBinding = await this._reconcile(signal, normalized.excludeSessionIds)
       assertNotAborted(signal)
       const target = this._targetObservation(normalized.sessionId, persistenceBinding)
       const fingerprint = requestFingerprint(normalized)
@@ -404,8 +408,24 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
     }
   }
 
-  private async _reconcile(signal: AbortSignal | undefined): Promise<PersistenceBinding> {
+  /**
+   * Rebuild the derived index from one stable observation and return its
+   * persistence binding.
+   *
+   * Archived exclusions reach the persistence listing, so an excluded Session
+   * is never listed, cold-read, or kept in the index: its stale rows count as
+   * deletions, which advances the generation and invalidates cursors that
+   * describe the unfiltered corpus.
+   * @param signal - optional cancellation for listing and cold reads.
+   * @param excludeSessionIds - archived Sessions this reconciliation treats as absent.
+   * @returns the persistence binding the observation was taken under.
+   */
+  private async _reconcile(
+    signal: AbortSignal | undefined,
+    excludeSessionIds?: ReadonlySet<SessionId>,
+  ): Promise<PersistenceBinding> {
     assertNotAborted(signal)
+    const excluded = excludeSessionIds ?? NO_EXCLUDED_SESSIONS
     const db = this._requireDb()
     const persistedRows = db.prepare(
       'SELECT id, revision, generation FROM persisted_sessions',
@@ -415,7 +435,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
     ).all() as unknown as IndexedLiveRow[]
     const persistedById = new Map(persistedRows.map(row => [row.id as SessionId, row]))
     const liveById = new Map(liveRows.map(row => [row.id as SessionId, row]))
-    const observation = await this._observeStable(persistedById, signal)
+    const observation = await this._observeStable(persistedById, signal, excluded)
     assertNotAborted(signal)
     const persistentChanges = observation.persistenceBinding.service === undefined
       ? []
@@ -495,21 +515,27 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
   private async _observeStable(
     indexed: ReadonlyMap<SessionId, IndexedPersistedRow>,
     signal: AbortSignal | undefined,
+    excluded: ReadonlySet<SessionId>,
   ): Promise<Observation> {
     for (let attempt = 0; attempt < STABLE_OBSERVATION_ATTEMPTS; attempt += 1) {
       assertNotAborted(signal)
       const persistenceBinding = this._persistenceBinding
       const persistence = persistenceBinding.service
-      const initiallyLive = new Set(this.ctx.sessions.list().map(session => session.id))
+      const initiallyLive = new Set(this.ctx.sessions.list()
+        .map(session => session.id)
+        .filter(id => !excluded.has(id)))
       let persisted = new Map<SessionId, ObservedPersistedSession>()
       if (persistence !== undefined) {
         try {
           const canReuseIndexed = this._lastPersistenceIdentity === undefined
             || this._lastPersistenceIdentity === persistenceBinding.identity
-          const listOptions = signal === undefined ? undefined : { signal }
+          const listOptions: SessionPersistenceListOptions = {
+            ...signal === undefined ? {} : { signal },
+            ...excluded.size === 0 ? {} : { excludeSessionIds: excluded },
+          }
           const before = await persistence.list(listOptions)
           assertNotAborted(signal)
-          persisted = materializePersistenceSnapshots(before)
+          persisted = materializePersistenceSnapshots(before, excluded)
           for (const entry of persisted.values()) {
             if (canReuseIndexed && indexed.get(entry.header.id)?.revision === entry.revision) continue
             // Skip work already shadowed by a live owner. The cold read is
@@ -527,7 +553,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
           assertNotAborted(signal)
           const afterSnapshots = await persistence.list(listOptions)
           assertNotAborted(signal)
-          const after = materializePersistenceSnapshots(afterSnapshots)
+          const after = materializePersistenceSnapshots(afterSnapshots, excluded)
           if (!samePersistenceSnapshots(persisted, after)) continue
           if (this._persistenceBinding !== persistenceBinding) continue
         } catch (error: unknown) {
@@ -547,6 +573,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
       }
       const live = new Map<SessionId, ObservedSession>()
       for (const session of this.ctx.sessions.list()) {
+        if (excluded.has(session.id)) continue
         const observed = observeLive(session)
         const durable = persisted.get(session.id)
         if (durable !== undefined) assertSessionHeadersCompatible(observed.header, durable.header)
@@ -892,10 +919,14 @@ function observeSession(
 
 function materializePersistenceSnapshots(
   snapshots: readonly SessionPersistenceSnapshot[],
+  excluded: ReadonlySet<SessionId>,
 ): Map<SessionId, ObservedPersistedSession> {
   if (!isRuntimeArray(snapshots)) throw new Error('persistence snapshots must be an array')
   const result = new Map<SessionId, ObservedPersistedSession>()
   for (const snapshot of snapshots) {
+    // A backend that ignores the exclusion still cannot make an archived
+    // Session observable: dropping it here happens before any cold read.
+    if (excluded.has(snapshot.header.id)) continue
     if (typeof snapshot.revision !== 'string') {
       throw new Error('persistence snapshot revision must be a string')
     }

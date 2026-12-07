@@ -110,6 +110,10 @@ export class SessionManager {
   private listPhase: SessionListPhase = 'pending'
   private listError: RemoteFailure | null = null
   private listInflight: Promise<void> | null = null
+  /** Admission of the in-flight list read: an ordinary read excludes archived Sessions. */
+  private listInflightIncludesArchived: boolean = false
+  /** Admission the next reconnect re-pull repeats (the archive view keeps its rows). */
+  private listIncludeArchived = false
   /** Active list request's mutation log; its identity also fences completion after reconnect. */
   private listMutations: SessionListMutation[] | null = null
   private readonly addresses = new Map<SessionId, SubagentAddress>()
@@ -391,9 +395,19 @@ export class SessionManager {
 
   // ---- List API ----
 
-  /** Full refresh via session.list (single-flight within one Host generation). */
-  refreshList(): Promise<void> {
-    if (this.listInflight !== null) return this.listInflight
+  /**
+   * Full refresh via session.list (single-flight within one Host generation).
+   * @param includeArchived - read archived Sessions too (the archive browser's view); the ordinary view omits them.
+   * @returns completion of the current or newly started pull, including one that re-reads a superseded admission.
+   */
+  refreshList(includeArchived = false): Promise<void> {
+    this.listIncludeArchived = includeArchived
+    if (this.listInflight !== null) {
+      if (this.listInflightIncludesArchived === includeArchived) return this.listInflight
+      // The in-flight read answers a different admission; answer the latest choice once it settles.
+      return this.listInflight.then(() => this.refreshList(this.listIncludeArchived))
+    }
+    this.listInflightIncludesArchived = includeArchived
     this.listState = 'loading'
     this.listError = null
     const established = this.summaries
@@ -402,7 +416,7 @@ export class SessionManager {
     this.notifier.markDirty()
     this.listInflight = (async () => {
       try {
-        const result = await this.remote.session.list({})
+        const result = await this.remote.session.list(includeArchived ? { includeArchived: true } : {})
         if (this.listMutations !== mutations) return
         if (result.ok) {
           const baseline: SessionSummary[] = this.listPhase === 'pending'
@@ -468,8 +482,12 @@ export class SessionManager {
   async search(
     query: string,
     signal: AbortSignal,
+    includeArchived = false,
   ): Promise<RemoteResult<{ items: SessionSearchResultItem[]; hasMore: boolean }>> {
-    const result = await this.remote.session.search({ query }, signal)
+    const result = await this.remote.session.search(
+      includeArchived ? { query, includeArchived: true } : { query },
+      signal,
+    )
     if (!result.ok) return result
     return {
       ok: true,
@@ -738,7 +756,7 @@ export class SessionManager {
     for (const store of this.projectionStores.values()) store.clear()
     this.listMutations = null
     this.listInflight = null
-    void this.refreshList()
+    void this.refreshList(this.listIncludeArchived)
     const parents = new Set(this.projectionLoads.keys())
     for (const id of this.sessions.keys()) {
       const address = this.addresses.get(id)

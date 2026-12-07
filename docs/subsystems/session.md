@@ -886,8 +886,9 @@ Host service backing the generated `ctx.remote.session` namespace.
 resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 
 /**
- * Read all visible Session rows without resuming an Agent.
- * @param _request - reserved empty list request.
+ * Read all visible Session rows without resuming an Agent. Archived Sessions
+ * are hidden unless the caller asks for the archive view.
+ * @param _request - optional archive admission for the archive browser.
  * @param signal - cancellation for persistence reads and summary generation.
  * @returns visible Session summaries ordered by activity.
  */
@@ -897,7 +898,7 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
  * Search visible Session content without resuming an Agent. A non-owner
  * receives only the hits whose Session `allows()` admits; `hasMore`
  * describes the bounded result before that filtering.
- * @param request - literal message-content query.
+ * @param request - literal message-content query and archive admission.
  * @param signal - cancellation for list and search reads.
  * @returns authorized bounded Session search results.
  */

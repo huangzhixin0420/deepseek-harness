@@ -367,10 +367,11 @@ export class ClientSessions implements ISessions {
 
   /**
    * Refresh the real Session baseline, reusing an in-flight pull.
+   * @param includeArchived - read archived Sessions too (the archive browser's view); the ordinary view omits them.
    * @returns completion of the current or newly started baseline pull.
    */
-  refresh(): Promise<void> {
-    return this.manager.refreshList()
+  refresh(includeArchived = false): Promise<void> {
+    return this.manager.refreshList(includeArchived)
   }
 
   /**
@@ -378,13 +379,15 @@ export class ClientSessions implements ISessions {
    * request-local; the list snapshot remains the metadata authority.
    * @param query - non-blank literal phrase.
    * @param signal - cancellation for a superseded search.
+   * @param includeArchived - search archived Sessions too (the archive browser's view).
    * @returns bounded results or a business/transport error.
    */
   search(
     query: string,
     signal: AbortSignal,
+    includeArchived = false,
   ): Promise<RemoteResult<{ items: SessionSearchResultItem[]; hasMore: boolean }>> {
-    return this.manager.search(query, signal)
+    return this.manager.search(query, signal, includeArchived)
   }
 
   /**

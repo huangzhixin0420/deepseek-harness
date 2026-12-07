@@ -2909,14 +2909,14 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: '@Remote(\'list\') async list(_request: SessionListRequest, signal: AbortSignal): Promise<SessionListValue>',
-        description: 'Read all visible Session rows without resuming an Agent.',
-        parameters: [{ name: '_request', description: 'reserved empty list request.' }, { name: 'signal', description: 'cancellation for persistence reads and summary generation.' }],
+        description: 'Read all visible Session rows without resuming an Agent. Archived Sessions are hidden unless the caller asks for the archive view.',
+        parameters: [{ name: '_request', description: 'optional archive admission for the archive browser.' }, { name: 'signal', description: 'cancellation for persistence reads and summary generation.' }],
         returns: 'visible Session summaries ordered by activity.',
       },
       {
         signature: '@Remote(\'search\') async search(request: SessionSearchRequest, signal: AbortSignal): Promise<SessionSearchValue>',
         description: 'Search visible Session content without resuming an Agent. A non-owner receives only the hits whose Session `allows()` admits; `hasMore` describes the bounded result before that filtering.',
-        parameters: [{ name: 'request', description: 'literal message-content query.' }, { name: 'signal', description: 'cancellation for list and search reads.' }],
+        parameters: [{ name: 'request', description: 'literal message-content query and archive admission.' }, { name: 'signal', description: 'cancellation for list and search reads.' }],
         returns: 'authorized bounded Session search results.',
       },
       {
@@ -3308,9 +3308,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'matching event hits and their target header from one indexed generation.',
       },
       {
-        signature: 'listSessions(signal?: AbortSignal): Promise<SessionRecord[]>',
-        description: 'List the complete logical corpus using live-preferred records.',
-        parameters: [{ name: 'signal', description: 'optional cancellation for persistence listing.' }],
+        signature: 'async listSessions(options?: AbortSignal | SessionListOptions): Promise<SessionRecord[]>',
+        description: 'List the logical corpus using live-preferred records.\n\nThe positional form stays supported for existing callers. Archive admission (`excludeSessionIds`/`includeArchived`) is optional: without it, the listing keeps its unfiltered legacy corpus.',
+        parameters: [{ name: 'options', description: 'optional cancellation, or listing options with archive admission.' }],
         returns: 'deterministic newest-first cloned session records.',
       },
       {
@@ -3321,9 +3321,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         throws: ['when persistence, header compatibility, or replay validation fails.'],
       },
       {
-        signature: 'async filterSessions( filters: readonly SessionResultFilter[], signal?: AbortSignal, ): Promise<SessionRecord[]>',
-        description: 'Filter the complete logical corpus with provider-independent predicates.',
-        parameters: [{ name: 'filters', description: 'ANDed session metadata and availability clauses.' }, { name: 'signal', description: 'optional cancellation for persistence listing.' }],
+        signature: 'async filterSessions( filters: readonly SessionResultFilter[], options?: AbortSignal | SessionListOptions, ): Promise<SessionRecord[]>',
+        description: 'Filter the logical corpus with provider-independent predicates.\n\nThe second argument accepts the legacy positional cancellation signal or SessionListOptions carrying archive admission.',
+        parameters: [{ name: 'filters', description: 'ANDed session metadata and availability clauses.' }, { name: 'options', description: 'optional cancellation, or listing options with archive admission.' }],
         returns: 'matching cloned records in deterministic newest-first order.',
       },
       {
@@ -4946,13 +4946,13 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: 'archiveSession(sessionId: SessionId, options: ArchiveSessionOptions = {}): Promise<void>',
-        description: 'Archive one session durably. The session must exist (live or in session persistence); its workspace accounting — or lack of one — is irrelevant. Without `stopActivity` the session must also be inactive: the `workspace/session-activity` waterfall is asked once, and any reported activity rejects with WorkspaceActiveSessionError before anything is written. With `stopActivity` the archive is written without an activity check, and the `workspace/session-stop` providers are then asked to stop the session\'s work: the durable archive set is what a provider\'s `agent/pre-step` gate reads, so every wake the stops induce is already blocked. Archiving drops the session\'s pin in the same durable write (pinning and archival are mutually exclusive). An already archived id resolves without writing, asking, or stopping.',
+        description: 'Archive one session durably. The session must exist (live or in session persistence); its workspace accounting — or lack of one — is irrelevant. The archive write also drops the session\'s in-memory header and canonical-cwd index, so later listings and validations never look at an archived header again. Without `stopActivity` the session must also be inactive: the `workspace/session-activity` waterfall is asked once, and any reported activity rejects with WorkspaceActiveSessionError before anything is written. With `stopActivity` the archive is written without an activity check, and the `workspace/session-stop` providers are then asked to stop the session\'s work: the durable archive set is what a provider\'s `agent/pre-step` gate reads, so every wake the stops induce is already blocked. Archiving drops the session\'s pin in the same durable write (pinning and archival are mutually exclusive). An already archived id resolves without writing, asking, or stopping.',
         parameters: [{ name: 'sessionId', description: 'The session to archive.' }, { name: 'options', description: 'Whether running work is stopped instead of refusing.' }],
         returns: 'resolution after durability, any stop requests, and follow-up admission.',
       },
       {
         signature: 'unarchiveSession(sessionId: SessionId): Promise<void>',
-        description: 'Unarchive one session durably by dropping it from the registry-global archive set; the accounting slot was never touched, so the session returns to its recorded position. Unarchiving runs no session-existence check because removing an id cannot introduce an unknown one, so an entry whose session is gone still resolves. An id that is not archived resolves without writing.',
+        description: 'Unarchive one session durably by dropping it from the registry-global archive set, then reads that one session\'s stored header and refills the in-memory header and canonical-cwd index; the accounting slot was never touched, so the session returns to its recorded position immediately. Unarchiving runs no session-existence check because removing an id cannot introduce an unknown one, so an entry whose session is gone still resolves. An id that is not archived resolves without writing.',
         parameters: [{ name: 'sessionId', description: 'The session to unarchive.' }],
         returns: 'resolution after durability.',
       },
@@ -8850,6 +8850,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SessionAddress = {\n    readonly kind: \'session\';\n    readonly sessionId: SessionId;\n} | {\n    readonly kind: \'subagent\';\n    readonly parentSessionId: SessionId;\n    readonly childSessionId: SessionId;\n    readonly mode: \'one-shot\' | \'continuable\' | \'unknown\';\n};',
   },
   {
+    name: 'SessionArchiveFilter',
+    declaration: 'export interface SessionArchiveFilter {\n    readonly excludeSessionIds?: readonly SessionId[] | ReadonlySet<SessionId>;\n    readonly includeArchived?: boolean;\n}',
+  },
+  {
     name: 'SessionAssistantStreamAttempt',
     declaration: 'export interface SessionAssistantStreamAttempt {\n    readonly attemptId: LlmAttemptId;\n    readonly startedAfterSeq: SessionSeqCursor;\n    readonly turn: number;\n    readonly step: number;\n    readonly nextIndex: number;\n    readonly stream: readonly JsonValue[];\n}',
   },
@@ -8963,7 +8967,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionEventSearchRequest',
-    declaration: 'export interface SessionEventSearchRequest {\n    sessionId: SessionId;\n    query: string;\n    filters?: readonly SessionEventMetadataFilter[];\n    limit?: number;\n    cursor?: SessionSearchCursor;\n}',
+    declaration: 'export interface SessionEventSearchRequest extends SessionArchiveFilter {\n    sessionId: SessionId;\n    query: string;\n    filters?: readonly SessionEventMetadataFilter[];\n    limit?: number;\n    cursor?: SessionSearchCursor;\n}',
   },
   {
     name: 'SessionEventsPage',
@@ -9082,8 +9086,12 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SessionLineageTrace = {\n    target: SessionRecord;\n    ancestors: SessionRecord[];\n    descendants: SessionLineageNode[];\n} & ({\n    complete: true;\n    root: SessionRecord;\n} | {\n    complete: false;\n    unresolvedParentId: SessionId;\n});',
   },
   {
+    name: 'SessionListOptions',
+    declaration: 'export interface SessionListOptions extends SessionArchiveFilter {\n    readonly signal?: AbortSignal;\n}',
+  },
+  {
     name: 'SessionListRequest',
-    declaration: 'export interface SessionListRequest {\n    readonly cursor?: string;\n}',
+    declaration: 'export interface SessionListRequest {\n    readonly cursor?: string;\n    readonly includeArchived?: boolean;\n}',
   },
   {
     name: 'SessionListValue',
@@ -9175,7 +9183,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionPersistenceListOptions',
-    declaration: 'export interface SessionPersistenceListOptions {\n    readonly signal?: AbortSignal;\n}',
+    declaration: 'export interface SessionPersistenceListOptions {\n    readonly signal?: AbortSignal;\n    readonly excludeSessionIds?: ReadonlySet<SessionId>;\n}',
   },
   {
     name: 'SessionPersistenceOpenOptions',

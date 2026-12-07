@@ -120,6 +120,7 @@ async function bench(access: 'fake' | 'static' = 'fake') {
     operation: (reference: SessionReference) => unknown,
   ) => await operation(retain(target)))
   const fork = vi.fn<ISessions['fork']>(async () => sid('forked'))
+  const refresh = vi.fn(async (_includeArchived = false) => undefined)
   const pinSession = vi.fn(async () => undefined)
   const unpinSession = vi.fn(async () => undefined)
   // The Host snapshots the injected hooks derive from and a pin's order write
@@ -155,6 +156,7 @@ async function bench(access: 'fake' | 'static' = 'fake') {
     sessionOf,
     subagentAddress: vi.fn(() => undefined),
     refreshProjections: vi.fn(() => Promise.resolve()),
+    refresh,
     fork,
   } as never)
   const pickDirectory = vi.fn(() => Promise.resolve({ ok: true as const, value: '/projects/picked' }))
@@ -169,7 +171,7 @@ async function bench(access: 'fake' | 'static' = 'fake') {
   ctx.provide('locale', locale)
   return {
     ctx, slots: ctx.get('slots') as SlotRegistry, locale, create, rename, commands, accessSource, whenResourceAccess, stopGuard,
-    retain, using, selectPanel, search, renameSession, binding, fork, pickDirectory, pinSession, unpinSession,
+    retain, using, selectPanel, search, refresh, renameSession, binding, fork, pickDirectory, pinSession, unpinSession,
     workspacesSubscribe, initializeDefault, history, scope, sessionOf,
     setWorkspaces: (snapshot: WorkspaceSnapshot): void => { workspaceSnapshot = snapshot },
     setSessions: (snapshot: SessionListState): void => { sessionSnapshot = snapshot },
@@ -269,6 +271,40 @@ describe('ui-workspace apply', () => {
     expect(inject).toEqual(['contextMenus',
       'slots', 'sessions', 'workspaces', 'locale', 'remote', 'remote.directoryPicker', 'layout', 'shortcuts', 'remoteAccess',
     ])
+  })
+
+  it('asks the Session list for archived rows exactly while the archive filter shows them', async () => {
+    const b = await bench()
+    onTestFinished(() => b.ctx.fiber.dispose())
+    declare(b.slots, 'sidebar.workspaces')
+    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    const view = viewInstance(b.slots)
+    // The ordinary view is the Host default: applying the plugin asks for no extra corpus.
+    expect(b.refresh).not.toHaveBeenCalled()
+    view.actions.setArchivedFilter('show')
+    expect(b.refresh).toHaveBeenLastCalledWith(true)
+    // Both archive filters read the same corpus, so switching between them asks nothing new.
+    view.actions.setArchivedFilter('only')
+    expect(b.refresh).toHaveBeenCalledOnce()
+    view.actions.setArchivedFilter('default')
+    expect(b.refresh).toHaveBeenLastCalledWith(false)
+    expect(b.refresh).toHaveBeenCalledTimes(2)
+  })
+
+  it('searches the archived corpus only while the archive filter shows archived rows', async () => {
+    const b = await bench()
+    onTestFinished(() => b.ctx.fiber.dispose())
+    declare(b.slots, 'sidebar.workspaces')
+    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    const browser = faceOf(b.slots.entries('sidebar.workspaces')[0]!) as WorkspaceBrowserInjected
+    const view = viewInstance(b.slots)
+    const signal = new AbortController().signal
+
+    await browser.searchSessions('match', signal)
+    expect(b.search).toHaveBeenLastCalledWith('match', signal)
+    view.actions.setArchivedFilter('show')
+    await browser.searchSessions('match', signal)
+    expect(b.search).toHaveBeenLastCalledWith('match', signal, true)
   })
 
   it('publishes the Workspace access Hook over the remoteAccess service', async () => {

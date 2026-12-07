@@ -1206,7 +1206,9 @@ export function WorkspaceBrowser({
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [normalizedQuery, searchSessions])
+    // The archive filter changes which corpus the request asks for, so a
+    // filter switch re-issues the current query against the new admission.
+  }, [normalizedQuery, searchSessions, archivedFilter])
 
   // The search results' restore button; the row actions own the rest of the
   // Session verbs as slot entries.

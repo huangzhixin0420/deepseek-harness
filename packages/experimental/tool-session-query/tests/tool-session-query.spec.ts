@@ -768,7 +768,9 @@ describe('workspace authority and lineage redaction', () => {
     let active = false
     vi.spyOn(mounted.ctx.sessionQuery, 'filterSessions')
       .mockImplementation(async (_filters, signal) => {
-        if (signal === undefined) throw new Error('expected parent-authorization signal')
+        if (signal === undefined || !('throwIfAborted' in signal)) {
+          throw new Error('expected parent-authorization signal')
+        }
         active = true
         const aborted = new Promise<void>((resolve) => {
           signal.addEventListener('abort', () => { resolve() }, { once: true })
@@ -1829,7 +1831,9 @@ describe('search paging, prior-history bounds, titles, and cancellation', () => 
     let active = false
     const filterSessions = vi.spyOn(mounted.ctx.sessionQuery, 'filterSessions')
       .mockImplementation(async (_filters, signal) => {
-        if (signal === undefined) throw new Error('expected authorization signal')
+        if (signal === undefined || !('throwIfAborted' in signal)) {
+          throw new Error('expected authorization signal')
+        }
         active = true
         const aborted = new Promise<void>((resolve) => {
           signal.addEventListener('abort', () => { resolve() }, { once: true })
@@ -1887,7 +1891,9 @@ describe('search paging, prior-history bounds, titles, and cancellation', () => 
     let deadlineSignal: AbortSignal | undefined
     const filterSessions = vi.spyOn(mounted.ctx.sessionQuery, 'filterSessions')
       .mockImplementation(async (_filters, signal) => {
-        if (signal === undefined) throw new Error('expected authorization signal')
+        if (signal === undefined || !('throwIfAborted' in signal)) {
+          throw new Error('expected authorization signal')
+        }
         deadlineSignal = signal
         active = true
         const aborted = new Promise<void>((resolve) => {

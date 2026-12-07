@@ -52,10 +52,19 @@ async function harness(options: HarnessOptions = {}) {
   ctx.provide('storageDomain', facility)
 
   let listed = options.sessions ?? []
-  const list = vi.fn(async (): Promise<SessionPersistenceSnapshot[]> =>
-    listed.map(header => ({ header, revision: SessionPersistenceRevision(`rev-${header.id}`) })))
+  const snapshotOf = (header: SessionHeader): SessionPersistenceSnapshot =>
+    ({ header, revision: SessionPersistenceRevision(`rev-${header.id}`) })
+  const list = vi.fn(async (
+    listOptions?: { excludeSessionIds?: ReadonlySet<SessionId> },
+  ): Promise<SessionPersistenceSnapshot[]> =>
+    listed
+      .filter(header => listOptions?.excludeSessionIds?.has(header.id) !== true)
+      .map(snapshotOf))
   const open = vi.fn(() => { throw new Error('event bodies must not be opened') })
-  const stat = vi.fn(() => { throw new Error('per-session stat must not be needed') })
+  const stat = vi.fn(async (id: SessionId): Promise<SessionPersistenceSnapshot | undefined> => {
+    const found = listed.find(header => header.id === id)
+    return found === undefined ? undefined : snapshotOf(found)
+  })
   ctx.provide('sessionPersistence', { list, open, stat } as never)
 
   if (options.sessionStore === true) {
@@ -1582,5 +1591,111 @@ describe('archive follow-up lifecycle', () => {
       expect(storedState(result.pool).archivedSessionIds).toEqual(['cleanup-error'])
       expect(warning).toHaveBeenCalled()
     } finally { await result.ctx.fiber.dispose() }
+  })
+})
+
+describe('archived header exclusion and index restoration', () => {
+  it('names every archived id for exclusion so startup never reads or accounts an archived header', async () => {
+    const archivedDir = await makeDir('archived-exclusion-archived')
+    const liveDir = await makeDir('archived-exclusion-live')
+    const sessions = [header('arch', archivedDir, 100), header('live', liveDir, 200)]
+    // Durable state already knows 'arch' is archived while the header-only
+    // bootstrap still has to run: only an excluded listing keeps its directory
+    // out of the registry.
+    const pool = storedPool([], { initialized: false, workspaceIds: [], archivedSessionIds: ['arch'] })
+    const result = await harness({ pool, sessions })
+
+    expect(result.list).toHaveBeenCalled()
+    expect(result.list.mock.calls.every(
+      ([options]) => options?.excludeSessionIds?.has(SessionId('arch')) === true,
+    )).toBe(true)
+    expect(result.registry.list().map(workspace => workspace.path)).toEqual([liveDir])
+    const internals = result.registry as unknown as {
+      headers: Map<SessionId, SessionHeader>
+      sessionPaths: Map<SessionId, string>
+    }
+    expect(internals.headers.has(SessionId('arch'))).toBe(false)
+    expect(internals.sessionPaths.has(SessionId('arch'))).toBe(false)
+    expect(internals.headers.has(SessionId('live'))).toBe(true)
+  })
+
+  it('invalidates the archived session header and path index but reserves its workspace slot', async () => {
+    const dir = await makeDir('archived-invalidation')
+    const result = await harness({ sessions: [header('keep', dir, 100), header('drop', dir, 200)] })
+    const workspace = result.registry.list()[0]!
+    const internals = result.registry as unknown as {
+      headers: Map<SessionId, SessionHeader>
+      sessionPaths: Map<SessionId, string>
+    }
+    expect(internals.headers.has(SessionId('drop'))).toBe(true)
+    expect(internals.sessionPaths.get(SessionId('drop'))).toBe(dir)
+    const statsBefore = result.stat.mock.calls.length
+
+    await result.registry.archiveSession(SessionId('drop'))
+    expect(internals.headers.has(SessionId('drop'))).toBe(false)
+    expect(internals.sessionPaths.has(SessionId('drop'))).toBe(false)
+    // Archiving reads no per-session header and drops no accounting slot.
+    expect(result.stat).toHaveBeenCalledTimes(statsBefore)
+    expect(storedRecord(result.pool, workspace.id).sessionIds).toEqual(['drop', 'keep'])
+    expect(workspace.sessionIds).toEqual(['drop', 'keep'])
+    // Another write on the workspace must not prune the reserved slot.
+    await workspace.setTitle('renamed')
+    expect(storedRecord(result.pool, workspace.id).sessionIds).toEqual(['drop', 'keep'])
+  })
+
+  it('refills one unarchived session by id into its original workspace slot', async () => {
+    const firstDir = await makeDir('unarchive-restore-first')
+    const secondDir = await makeDir('unarchive-restore-second')
+    const result = await harness({
+      sessions: [header('a1', firstDir, 100), header('a2', firstDir, 200), header('b1', secondDir, 300)],
+    })
+    const byPath = new Map(result.registry.list().map(workspace => [workspace.path, workspace]))
+    const first = byPath.get(firstDir)!
+    const second = byPath.get(secondDir)!
+    const internals = result.registry as unknown as {
+      headers: Map<SessionId, SessionHeader>
+      sessionPaths: Map<SessionId, string>
+    }
+    await result.registry.archiveSession(SessionId('b1'))
+    expect(internals.sessionPaths.has(SessionId('b1'))).toBe(false)
+    const listings = result.list.mock.calls.length
+
+    await result.registry.unarchiveSession(SessionId('b1'))
+    // One address-by-id read, never another full listing.
+    expect(result.stat).toHaveBeenCalledWith(SessionId('b1'))
+    expect(result.list.mock.calls.length).toBe(listings)
+    expect(internals.headers.get(SessionId('b1'))?.id).toBe(SessionId('b1'))
+    expect(internals.sessionPaths.get(SessionId('b1'))).toBe(secondDir)
+    // Immediately visible again, and only in the workspace that recorded it.
+    expect(second.sessionIds).toEqual(['b1'])
+    expect(first.sessionIds).toEqual(['a2', 'a1'])
+    expect(result.registry.archivedSessionIds).toEqual([])
+  })
+
+  it('keeps unarchive durable and idempotent when the stored header is missing or unreadable', async () => {
+    const dir = await makeDir('unarchive-missing-header')
+    const result = await harness({
+      sessions: [header('vanished', dir, 100), header('broken', dir, 200)],
+    })
+    const warning = vi.spyOn(result.ctx.logger, 'warn').mockImplementation(() => {})
+    await result.registry.archiveSession(SessionId('vanished'))
+    await result.registry.archiveSession(SessionId('broken'))
+    result.setSessions([])
+
+    await expect(result.registry.unarchiveSession(SessionId('vanished'))).resolves.toBeUndefined()
+    expect(result.registry.archivedSessionIds).toEqual(['broken'])
+    expect(warning).toHaveBeenCalledWith(
+      expect.stringContaining("unarchived session 'vanished' has no readable stored header"),
+    )
+
+    result.stat.mockRejectedValueOnce(new Error('per-session stat unavailable'))
+    await expect(result.registry.unarchiveSession(SessionId('broken'))).resolves.toBeUndefined()
+    expect(result.registry.archivedSessionIds).toEqual([])
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('per-session stat unavailable'))
+
+    // Removing an absent id stays a silent no-op: no read runs again.
+    const reads = result.stat.mock.calls.length
+    await expect(result.registry.unarchiveSession(SessionId('vanished'))).resolves.toBeUndefined()
+    expect(result.stat.mock.calls.length).toBe(reads)
   })
 })

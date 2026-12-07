@@ -106,20 +106,26 @@ export interface ISessions {
   refreshProjections(sessionId: SessionId): Promise<void>
 
   /**
-   * Refresh the Host-authoritative Session list.
+   * Refresh the Host-authoritative Session list. An ordinary refresh omits
+   * archived Sessions, so the archive view must ask for them explicitly;
+   * a reconnect re-pulls the admission last requested.
+   * @param includeArchived - read archived Sessions too (the archive browser's view).
    * @returns completion of the current or newly started Session-list refresh.
    */
-  refresh(): Promise<void>
+  refresh(includeArchived?: boolean): Promise<void>
   /**
    * Search the Host's visible message-content index. Results stay
    * request-local; the list snapshot remains the metadata authority.
    * @param query - non-blank literal phrase.
    * @param signal - cancellation for a superseded search.
+   * @param includeArchived - search archived Sessions too (the archive browser's view); rows still
+   *   need the matching list admission to render, because the snapshot is the metadata authority.
    * @returns bounded results, or a business/transport error.
    */
   search(
     query: string,
     signal: AbortSignal,
+    includeArchived?: boolean,
   ): Promise<RemoteResult<{ items: SessionSearchResultItem[]; hasMore: boolean }>>
   /**
    * Fork a session from an exact inclusive prefix of the source; on

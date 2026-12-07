@@ -1798,6 +1798,24 @@ describe('WorkspaceBrowser', () => {
     }
   })
 
+  it('re-issues the active search when the archive filter changes the admitted corpus', async () => {
+    vi.useFakeTimers()
+    try {
+      const searchSessions = vi.fn(async () => ({ items: [], hasMore: false }))
+      const b = mount({ searchSessions })
+      fireEvent.change(screen.getByPlaceholderText('搜索会话名称'), { target: { value: 'needle' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+      expect(searchSessions).toHaveBeenCalledOnce()
+
+      act(() => { b.store.actions.setArchivedFilter('show') })
+      await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+      expect(searchSessions).toHaveBeenCalledTimes(2)
+      expect(searchSessions).toHaveBeenLastCalledWith('needle', expect.any(AbortSignal))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('keeps local matches without a warning when Host search fails', async () => {
     vi.useFakeTimers()
     try {

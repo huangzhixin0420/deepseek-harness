@@ -194,11 +194,18 @@ export class WorkspaceRegistry extends Service {
   private readonly sessionPaths = new Map<SessionId, string>()
   private readonly missingSessionPaths = new Set<SessionId>()
   private readonly invalidSessionPaths = new Map<SessionId, string>()
+  private archivedIds: ReadonlySet<SessionId> = new Set()
+  private archivedIdsSource?: readonly SessionId[]
   private operationTail: Promise<void> = Promise.resolve()
 
   private readonly host: WorkspaceEntityHost = {
     table: () => this.requireTable(),
-    candidateMatches: (id, path) => this.sessionPaths.get(id) === path || this.missingSessionPaths.has(id),
+    // An archived session's index entry is dropped on archive, so its recorded
+    // slot is reserved by the durable archive set alone: membership pruning must
+    // never discard the position an unarchive restores.
+    candidateMatches: (id, path) => this.sessionPaths.get(id) === path
+      || this.missingSessionPaths.has(id)
+      || this.archivedIndex().has(id),
     readSessionHeader: id => this.readSessionHeader(id),
     rememberSessionPath: (id, path) => {
       this.sessionPaths.set(id, path)
@@ -364,6 +371,9 @@ export class WorkspaceRegistry extends Service {
   /**
    * Archive one session durably. The session must exist (live or in session
    * persistence); its workspace accounting — or lack of one — is irrelevant.
+   * The archive write also drops the session's in-memory header and
+   * canonical-cwd index, so later listings and validations never look at an
+   * archived header again.
    * Without `stopActivity` the session must also be inactive: the
    * `workspace/session-activity` waterfall is asked once, and any reported
    * activity rejects with {@link WorkspaceActiveSessionError} before anything
@@ -398,6 +408,9 @@ export class WorkspaceRegistry extends Service {
         archivedSessionIds: [...state.archivedSessionIds, sessionId],
         pinnedSessionIds: state.pinnedSessionIds.filter(id => id !== sessionId),
       })
+      // The durable archive set is the authority; drop the in-memory header and
+      // canonical-cwd index now so nothing re-reads an archived header.
+      this.forgetSessionIndex(sessionId)
       if (options.stopActivity === true) await this.stopSessionActivity(sessionId)
       try {
         await this.ctx.parallel('workspace/session-archived', { sessionId })
@@ -409,8 +422,10 @@ export class WorkspaceRegistry extends Service {
 
   /**
    * Unarchive one session durably by dropping it from the registry-global
-   * archive set; the accounting slot was never touched, so the session
-   * returns to its recorded position. Unarchiving runs no session-existence
+   * archive set, then reads that one session's stored header and refills the
+   * in-memory header and canonical-cwd index; the accounting slot was never
+   * touched, so the session returns to its recorded position immediately.
+   * Unarchiving runs no session-existence
    * check because removing an id cannot introduce an unknown one, so an
    * entry whose session is gone still resolves. An id that is not archived
    * resolves without writing.
@@ -424,10 +439,14 @@ export class WorkspaceRegistry extends Service {
       const state = this.requireState()
       if (!state.archivedSessionIds.includes(sessionId)) return
       await this.ctx.parallel('workspace/session-unarchiving', { sessionId })
+      const current = this.requireState()
       await this.setState({
-        ...state,
-        archivedSessionIds: state.archivedSessionIds.filter(id => id !== sessionId),
+        ...current,
+        archivedSessionIds: current.archivedSessionIds.filter(id => id !== sessionId),
       })
+      // The slot was never touched, so refilling the index makes the session
+      // visible in its original workspace immediately.
+      await this.restoreSessionIndex(sessionId)
     })
   }
 
@@ -851,16 +870,27 @@ export class WorkspaceRegistry extends Service {
     }
   }
 
-  /** Every stored session's header, projected from the persistence snapshot listing. */
+  /**
+   * Every stored session header the registry still tracks, projected from the
+   * persistence snapshot listing. Archived ids are named for exclusion so a
+   * backend skips their storage entirely: startup never reads an archived
+   * header, and the archive set stays the only record of those sessions.
+   */
   private async listStoredHeaders(): Promise<SessionHeader[]> {
-    const snapshots = await this.ctx.sessionPersistence.list()
+    const excludeSessionIds = this.archivedIndex()
+    const snapshots = await this.ctx.sessionPersistence.list(
+      excludeSessionIds.size === 0 ? undefined : { excludeSessionIds },
+    )
     return snapshots.map(snapshot => snapshot.header)
   }
 
   private async indexLiveSessions(): Promise<void> {
     const sessions = this.ctx.get('sessions')
     if (sessions === undefined) return
-    await this.indexHeaders(sessions.list().map(session => session.header))
+    const archived = this.archivedIndex()
+    await this.indexHeaders(sessions.list()
+      .map(session => session.header)
+      .filter(header => !archived.has(header.id)))
   }
 
   private reportFilteredCandidates(): void {
@@ -896,6 +926,68 @@ export class WorkspaceRegistry extends Service {
       throw new Error(`cannot validate session '${id}': session persistence holds no such session`)
     }
     return header
+  }
+
+  /**
+   * The durable archive set as a lookup, cached against the identity of the
+   * state array: every write replaces that array, so the cache can never hold
+   * stale membership.
+   */
+  private archivedIndex(): ReadonlySet<SessionId> {
+    const archivedSessionIds = this.requireState().archivedSessionIds
+    if (this.archivedIdsSource !== archivedSessionIds) {
+      this.archivedIds = new Set(archivedSessionIds)
+      this.archivedIdsSource = archivedSessionIds
+    }
+    return this.archivedIds
+  }
+
+  /**
+   * Drop every in-memory fact about one archived session — header, canonical
+   * cwd entry, and any miss/invalid classification. The durable workspace
+   * account is deliberately untouched, so the slot stays reserved for an
+   * unarchive that restores the same position.
+   */
+  private forgetSessionIndex(sessionId: SessionId): void {
+    this.headers.delete(sessionId)
+    this.sessionPaths.delete(sessionId)
+    this.missingSessionPaths.delete(sessionId)
+    this.invalidSessionPaths.delete(sessionId)
+  }
+
+  /**
+   * Refill one unarchived session's header and canonical-cwd index by reading
+   * that session alone, never a full listing. A session whose header vanished
+   * or cannot be read is logged and skipped: the unarchive stays durable and
+   * idempotent, and a later startup reindexes any header still on disk.
+   */
+  private async restoreSessionIndex(sessionId: SessionId): Promise<void> {
+    try {
+      const header = await this.readStoredSessionHeader(sessionId)
+      if (header === undefined) {
+        this.ctx.logger.warn(
+          `workspace: unarchived session '${sessionId}' has no readable stored header; `
+          + 'its workspace slot stays reserved',
+        )
+        return
+      }
+      await this.indexHeader(header)
+    } catch (error) {
+      this.ctx.logger.warn(
+        `workspace: reading the stored header of unarchived session '${sessionId}' failed: ${String(error)}`,
+      )
+    }
+  }
+
+  /**
+   * One stored session header addressed by id: the live store when the session
+   * is loaded, else a per-session persistence `stat` that skips every other
+   * session's artifacts.
+   */
+  private async readStoredSessionHeader(id: SessionId): Promise<SessionHeader | undefined> {
+    const live = this.ctx.get('sessions')?.get(id)
+    if (live !== undefined) return live.header
+    return (await this.ctx.sessionPersistence.stat(id))?.header
   }
 
   private requireTable(): KvTable<WorkspaceId, WorkspaceRecord> {

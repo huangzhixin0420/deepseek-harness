@@ -588,20 +588,27 @@ class JsonlSessionPersistence extends SessionPersistence {
   /**
    * List every stored session visible to this process: materialized artifacts
    * plus this process's created-but-unmaterialized sessions.
-   * @param options - optional cancellation.
+   *
+   * An excluded session is skipped by its encoded directory name before any
+   * read inside that directory, so its contents, header, and stat are never
+   * touched — not even by the root encoding check or a historical corpus
+   * fingerprint. Its pending entry (if any) is filtered out too.
+   * @param options - optional cancellation and session ids to exclude.
    * @returns one snapshot per session, in no promised order.
    */
   async list(options?: SessionPersistenceListOptions): Promise<readonly SessionPersistenceSnapshot[]> {
     const signal = options?.signal
+    const excluded = this.excludedSegments(options)
     const snapshots: SessionPersistenceSnapshot[] = []
     const listed = new Set<SessionId>()
     // Snapshot pending entries BEFORE scanning storage: a session whose first
     // append lands mid-scan is then still in this snapshot (its artifact may
     // predate the scan), so create-to-list visibility never has a hole.
     const pending = [...this.tracker.pendingEntries()]
-    const artifacts = await this.listArtifacts(signal)
+      .filter(([id]) => options?.excludeSessionIds?.has(id) !== true)
+    const artifacts = await this.listArtifacts(signal, excluded)
     const corpusRevision = artifacts.some(artifact => artifact.sourceVersion < SESSION_FORMAT_VERSION)
-      ? await this.historicalCorpusRevision(signal) : undefined
+      ? await this.historicalCorpusRevision(signal, excluded) : undefined
     const statted = settledValues(await settleLimited(this.listLimit, artifacts, async (artifact) => {
       signal?.throwIfAborted()
       try {
@@ -1279,11 +1286,14 @@ class JsonlSessionPersistence extends SessionPersistence {
   }
 
   /** Enumerate selected physical generations without interpreting their headers or bodies. */
-  private async listGenerations(signal?: AbortSignal): Promise<ResolvedJsonlGeneration[]> {
+  private async listGenerations(
+    signal?: AbortSignal,
+    excluded?: ReadonlySet<string>,
+  ): Promise<ResolvedJsonlGeneration[]> {
     const selected = await this.mapSessionDirectories((dir) => {
       signal?.throwIfAborted()
       return this.resolveGenerationInDirectory(dir, signal)
-    }, signal)
+    }, signal, excluded)
     return selected.filter(source => source !== undefined)
   }
 
@@ -1294,16 +1304,22 @@ class JsonlSessionPersistence extends SessionPersistence {
    * traversal after the directories of the projects before it.
    * @param task - per-directory operation; must not wait on the listing limiter.
    * @param signal - optional cancellation for directory listings.
+   * @param excluded - encoded session directory names to skip before any read inside them.
    * @returns per-directory results in traversal order.
    */
   private async mapSessionDirectories<R>(
     task: (dir: string) => Promise<R>,
     signal?: AbortSignal,
+    excluded?: ReadonlySet<string>,
   ): Promise<R[]> {
     const limit = this.listLimit
     // The root read counts against the same bound as every other listing read.
     const projectDirs = await limit(() => this.listProjectDirs(signal))
-    const projects = await settleLimited(limit, projectDirs, project => this.listSessionDirs(project, signal))
+    const projects = await settleLimited(
+      limit,
+      projectDirs,
+      project => this.listSessionDirs(project, signal, excluded),
+    )
     const dirs: string[] = []
     let projectFailure: PromiseRejectedResult | undefined
     for (const outcome of projects) {
@@ -1319,9 +1335,28 @@ class JsonlSessionPersistence extends SessionPersistence {
     return results
   }
 
-  /** Historical logical events depend on the corpus, including members with unreadable headers. */
-  private async historicalCorpusRevision(signal?: AbortSignal): Promise<string> {
-    const paths = (await this.listGenerations(signal)).map(source => source.sourcePath).sort()
+  /**
+   * Encode the caller's excluded ids once per listing, so traversal can skip a
+   * Session by its encoded directory name before reading anything inside it.
+   * @param options - optional listing options carrying the caller's excluded ids.
+   * @returns encoded directory names to skip, or `undefined` when nothing is excluded.
+   */
+  private excludedSegments(options?: SessionPersistenceListOptions): ReadonlySet<string> | undefined {
+    const excluded = options?.excludeSessionIds
+    if (excluded === undefined || excluded.size === 0) return undefined
+    return new Set([...excluded].map(id => encodeSegment(id)))
+  }
+
+  /**
+   * Historical logical events depend on the corpus, including members with
+   * unreadable headers. An excluded Session is absent from the corpus
+   * fingerprint as well as the listing, so the fingerprint never reads it.
+   */
+  private async historicalCorpusRevision(
+    signal?: AbortSignal,
+    excluded?: ReadonlySet<string>,
+  ): Promise<string> {
+    const paths = (await this.listGenerations(signal, excluded)).map(source => source.sourcePath).sort()
     const entries = settledValues(await settleLimited(this.listLimit, paths, async (path) => {
       signal?.throwIfAborted()
       try {
@@ -1339,11 +1374,12 @@ class JsonlSessionPersistence extends SessionPersistence {
 
   private async listArtifacts(
     signal?: AbortSignal,
+    excluded?: ReadonlySet<string>,
   ): Promise<Array<GenerationHeader & { path: string; sourceVersion: number }>> {
     signal?.throwIfAborted()
-    await this.ensureRootEncoding()
+    await this.ensureRootEncoding(excluded)
     signal?.throwIfAborted()
-    const generations = await this.listGenerations(signal)
+    const generations = await this.listGenerations(signal, excluded)
     const headers = await settleLimited(this.listLimit, generations, async (selected) => {
       signal?.throwIfAborted()
       try {
@@ -1883,28 +1919,54 @@ class JsonlSessionPersistence extends SessionPersistence {
     }
   }
 
-  /** List session-owned directories and reject the obsolete flat-file layout. */
-  private async listSessionDirs(project: string, signal?: AbortSignal): Promise<string[]> {
+  /**
+   * List session-owned directories and reject the obsolete flat-file layout.
+   * An excluded Session is dropped by its encoded directory name here, so no
+   * caller ever reads a listing entry, header, or stat inside its directory.
+   * @param project - one project directory under the configured root.
+   * @param signal - optional cancellation for the directory listing.
+   * @param excluded - encoded session directory names to skip.
+   * @returns the included session directories, in directory-listing order.
+   */
+  private async listSessionDirs(
+    project: string,
+    signal?: AbortSignal,
+    excluded?: ReadonlySet<string>,
+  ): Promise<string[]> {
     signal?.throwIfAborted()
     const entries = await readdir(project, { withFileTypes: true })
     signal?.throwIfAborted()
     const legacy = entries.find(entry =>
       entry.isFile() && (entry.name.endsWith('.jsonl') || entry.name.endsWith('.jsonl.zstd')))
     if (legacy !== undefined) throw this.legacyLayout(join(project, legacy.name))
-    return entries.filter(entry => entry.isDirectory()).map(entry => join(project, entry.name))
+    return entries
+      .filter(entry => entry.isDirectory() && excluded?.has(entry.name) !== true)
+      .map(entry => join(project, entry.name))
   }
 
-  /** Reject a root that already belongs to the other physical encoding. */
-  private ensureRootEncoding(): Promise<void> {
-    this.rootEncodingCheck ??= this.checkRootEncoding()
-    return this.rootEncodingCheck
+  /**
+   * Reject a root that already belongs to the other physical encoding.
+   *
+   * The full check is cached per backend instance. A check that skips excluded
+   * Sessions certifies less than the whole root, so it is not cached: a later
+   * unfiltered listing still validates the directories this call skipped.
+   * @param excluded - encoded session directory names whose contents must not be read.
+   * @returns resolution once the covered directories have been checked.
+   */
+  private ensureRootEncoding(excluded?: ReadonlySet<string>): Promise<void> {
+    if (this.rootEncodingCheck !== undefined) return this.rootEncodingCheck
+    if (excluded === undefined || excluded.size === 0) {
+      this.rootEncodingCheck = this.checkRootEncoding()
+      return this.rootEncodingCheck
+    }
+    return this.checkRootEncoding(excluded)
   }
 
-  private async checkRootEncoding(): Promise<void> {
+  private async checkRootEncoding(excluded?: ReadonlySet<string>): Promise<void> {
     await this.mapSessionDirectories(async (dir) => {
       const incompatible = await this.findOppositeGenerationInDirectory(dir)
       if (incompatible !== undefined) throw this.encodingMismatch(incompatible)
-    })
+    }, undefined, excluded)
   }
 
   private async rejectLegacyFlatArtifact(

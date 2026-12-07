@@ -918,14 +918,17 @@ describe('SQLite reconciliation and source lifecycle', () => {
     const ctx = await liveContext({ path: ':memory:', defaultLimit: 1, maxLimit: 2 })
     const persistence = await ctx.plugin(TestPersistence)
     const internals = ctx.sessionQuery as unknown as {
-      _reconcile(signal: AbortSignal | undefined): Promise<{
+      _reconcile(
+        signal: AbortSignal | undefined,
+        excludeSessionIds?: ReadonlySet<SessionIdType>,
+      ): Promise<{
         identity: symbol
         service?: SessionPersistence
       }>
     }
     const reconcile = internals._reconcile.bind(internals)
-    const boundary = vi.spyOn(internals, '_reconcile').mockImplementation(async (signal) => {
-      const binding = await reconcile(signal)
+    const boundary = vi.spyOn(internals, '_reconcile').mockImplementation(async (signal, excludeSessionIds) => {
+      const binding = await reconcile(signal, excludeSessionIds)
       await persistence.dispose()
       return binding
     })
