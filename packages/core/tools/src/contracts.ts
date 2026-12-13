@@ -498,12 +498,17 @@ export type PostToolDecision =
  * Per-scope filter over inherited tools: global and ancestor registrations,
  * including entries an ancestor includes from another registry. Restrictions
  * intersect and do not affect the restricting scope's own contributions.
+ * `includeOwn` also applies the filter to the viewing scope's own
+ * registrations and inclusions; its omission preserves the inherited-only
+ * behavior where own contributions remain visible.
  */
 export interface ToolRestriction {
   /** Inherited tool names that stay visible; every other inherited tool is removed. */
   readonly allow?: readonly string[]
   /** Inherited tool names removed from visibility; a name nothing offers is accepted. */
   readonly deny?: readonly string[]
+  /** Apply the same filter to own registrations and inclusions; defaults to `false`. */
+  readonly includeOwn?: boolean
 }
 
 /**

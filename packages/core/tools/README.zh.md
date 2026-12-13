@@ -89,7 +89,7 @@ ctx.tools.register(defineTool({
 
 ### 按 agent 限制工具
 
-`ctx.tools.restrict(filter)` 对单个 agent 继承的工具应用允许或拒绝掩码，包括祖先作用域从其他注册表引入的工具；掩码取交集，该作用域自身的注册与引入保持可见，限制在 dispose（资源释放）时解除。`allow` 中的名称必须是继承的工具名，而 `deny` 可以接受尚无任何来源提供的名称。根注册表把该掩码应用到其条目与程序绑定上，而被限制工具的 `guidance` 对该 agent 停止渲染。需要匹配实际执行的定义的策略读取 `exec.definition`。`projectToolSchema()` 返回定义面向模型的 schema，不含其回调。
+`ctx.tools.restrict(filter)` 对单个 agent 继承的工具应用允许或拒绝掩码，包括祖先作用域从其他注册表引入的工具；掩码对继承工具取交集，该作用域自身的注册与引入保持可见，除非该作用域自身的过滤器设置了 `includeOwn`，限制在 dispose（资源释放）时解除。设置 `includeOwn: true` 后，同一掩码也作用于声明该限制的作用域自身的注册与引入，并可命名这些贡献，因此后续新增的自身注册会保持隐藏，直到刷新后的 allow 列表放行；祖先的过滤器绝不会遮蔽后代的自身注册。`allow` 中的名称必须是继承的工具名，而 `deny` 可以接受尚无任何来源提供的名称。根注册表把该掩码应用到其条目与程序绑定上，而被限制工具的 `guidance` 对该 agent 停止渲染。需要匹配实际执行的定义的策略读取 `exec.definition`。`ctx.tools.catalog(scope)` 返回近作用域遮蔽之后全部已注册名称的模型可见 schema，包括被限制的工具，其中 parameters 为深拷贝，且不含执行与展示回调；它不授予执行准入。`projectToolSchema()` 返回定义面向模型的 schema，不含其回调。
 
 ### 对调用实施策略
 
