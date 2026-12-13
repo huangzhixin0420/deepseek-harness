@@ -70,21 +70,22 @@ jobs:
           "PNPM_STORE_DIR=$store" >> $env:GITHUB_ENV
           "npm_config_store_dir=$store" >> $env:GITHUB_ENV
       - name: Write the unsigned Windows packaging environment
-        working-directory: custom
         run: |
-          # 0.3.0 reads the Windows packaging settings from apps/desktop/.env.windows; the example file
-          # carries every template setting, and only the two origins need real HTTPS values here.
-          $example = Join-Path $env:GITHUB_WORKSPACE 'custom/apps/desktop/.env.windows.example'
-          $target = Join-Path $env:GITHUB_WORKSPACE 'custom/apps/desktop/.env.windows'
-          if (-not (Test-Path -LiteralPath $example -PathType Leaf)) { throw "custom core: the Windows environment template is missing at $example" }
+          # 0.3.0 reads the Windows packaging settings from apps/desktop/.env.windows; both checkout
+          # trees build an installer here, so each needs its own copy derived from its own example.
           $origin = 'https://custom-core.acceptance.invalid'
-          $lines = @(Get-Content -LiteralPath $example) | ForEach-Object {
-            if ($_ -match '^DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN=') { "DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN=$origin" }
-            elseif ($_ -match '^DOWNLOAD_TEST_ORIGIN=') { "DOWNLOAD_TEST_ORIGIN=$origin" }
-            else { $_ }
+          foreach ($tree in @('baseline', 'custom')) {
+            $example = Join-Path $env:GITHUB_WORKSPACE "$tree/apps/desktop/.env.windows.example"
+            $target = Join-Path $env:GITHUB_WORKSPACE "$tree/apps/desktop/.env.windows"
+            if (-not (Test-Path -LiteralPath $example -PathType Leaf)) { throw "${tree}: the Windows environment template is missing at $example" }
+            $lines = @(Get-Content -LiteralPath $example) | ForEach-Object {
+              if ($_ -match '^DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN=') { "DSH_DESKTOP_MANDATORY_UPDATE_TEST_ORIGIN=$origin" }
+              elseif ($_ -match '^DOWNLOAD_TEST_ORIGIN=') { "DOWNLOAD_TEST_ORIGIN=$origin" }
+              else { $_ }
+            }
+            Set-Content -LiteralPath $target -Value ($lines -join "`n") -Encoding utf8
+            Write-Output "${tree}: wrote $target"
           }
-          Set-Content -LiteralPath $target -Value ($lines -join "`n") -Encoding utf8
-          Write-Output "custom core: wrote $target"
       - name: Guard free disk space before the baseline install
         run: |
           # Both checkouts and one build must fit; the guard prints the bytes CI records and fails closed.
