@@ -87,6 +87,7 @@ export type ContinuableSubagentDescriptorInput = Pick<ContinuableSubagentDescrip
 const toolFilterSchema = z.strictObject({
   allow: z.array(z.string()).exactOptional(),
   deny: z.array(z.string()).exactOptional(),
+  includeOwn: z.boolean().exactOptional(),
 }).refine(filter => filter.allow !== undefined || filter.deny !== undefined)
 
 const descriptorSchema = z.discriminatedUnion('mode', [
@@ -108,7 +109,6 @@ const descriptorSchema = z.discriminatedUnion('mode', [
     toolFilter: toolFilterSchema.exactOptional(),
   }),
 ])
-
 /** Unknown fields take priority over malformed values within the same object. */
 function descriptorProblem(issues: readonly z.core.$ZodIssue[]): string {
   const first = issues.reduce((earlier, issue) => {
@@ -119,6 +119,7 @@ function descriptorProblem(issues: readonly z.core.$ZodIssue[]): string {
   if (first.code === 'unrecognized_keys') return `${String(field ?? 'payload')} has unknown field "${first.keys[0]}"`
   if (field === 'mode') return 'mode must be "one-shot" or "continuable"'
   if (field !== 'toolFilter') return `${String(field)} must be a string`
+  if (key === 'includeOwn') return 'toolFilter.includeOwn must be a boolean'
   if (key !== undefined) return `toolFilter.${String(key)} must be an array of strings`
   return first.code === 'custom' ? 'toolFilter must declare allow and/or deny' : 'toolFilter must be an object'
 }
