@@ -2,6 +2,7 @@
 import { Service } from '@deepseek-ai/cordis'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { AnonymousEntries, NamedEntries, ScopedLayers, scopeOf, scopeChainOf } from '@deepseek-ai/dsh-scope'
 import type { ScopeKey, ScopeLayer } from '@deepseek-ai/dsh-scope'
 import type { AssembleContext } from '@deepseek-ai/dsh-system-prompt'
@@ -41,6 +42,7 @@ declare module '@deepseek-ai/cordis' {
 interface CompiledToolRestriction {
   readonly allow?: ReadonlySet<string>
   readonly deny?: ReadonlySet<string>
+  readonly includeOwn: boolean
 }
 
 /** Names one scope's contributions can offer before restrictions. */
@@ -68,9 +70,17 @@ class ToolLayer implements ScopeLayer {
     return this.tools.isEmpty() && this.includes.isEmpty() && this.restrictions.isEmpty()
   }
 
-  /** Whether every compiled restriction in this layer admits an inherited tool name. */
-  admits(name: string): boolean {
+  /**
+   * Whether every compiled restriction in this layer admits a tool name. A
+   * restriction that opts into own admission also filters the scope's own
+   * contributions; the inherited view keeps every restriction.
+   * @param name - tool name being admitted.
+   * @param own - whether the name belongs to the scope's own contributions.
+   * @returns true when no restriction rejects the name.
+   */
+  admits(name: string, own: boolean): boolean {
     for (const filter of this.restrictions.values()) {
+      if (own && !filter.includeOwn) continue
       if ((filter.allow !== undefined && !filter.allow.has(name))
         || (filter.deny !== undefined && filter.deny.has(name))) return false
     }
@@ -261,12 +271,14 @@ export class ToolsService extends Service implements ToolRegistry {
 
   /**
    * Restrict inherited tools for the calling scope. Restrictions intersect;
-   * the scope's own registrations and inclusions stay visible. `allow` names
-   * must be ones an inherited registration or inclusion can offer; an
+   * the scope's own registrations and inclusions stay visible unless the
+   * filter sets `includeOwn`, which applies the same mask to them. `allow`
+   * names must be ones an inherited registration or inclusion can offer; an
    * inclusion contributes its unscoped entries, so a tool a provider adds to
-   * Agents later can be allowed in advance. `deny` accepts any name, so a
-   * scope can deny a tool before anything offers it.
-   * @param filter - inherited-tool mask: `allow` (keep only) and/or `deny` (remove).
+   * Agents later can be allowed in advance. With `includeOwn`, an `allow`
+   * name may also be one this scope registers or includes itself. `deny`
+   * accepts any name, so a scope can deny a tool before anything offers it.
+   * @param filter - inherited-tool mask: `allow` (keep only) and/or `deny` (remove), with optional own inclusion.
    * @returns the exact disposer that lifts this restriction.
    * @throws Error when the context is unscoped, the filter is empty, a name is `run_code`, or an `allow` name is not inherited.
    */
@@ -283,14 +295,18 @@ export class ToolsService extends Service implements ToolRegistry {
     const compiled: CompiledToolRestriction = {
       ...allow !== undefined ? { allow: new Set(allow) } : {},
       ...deny !== undefined ? { deny: new Set(deny) } : {},
+      includeOwn: filter.includeOwn === true,
     }
     if ([...allow ?? [], ...deny ?? []].includes(RUN_CODE_NAME)) {
       throw new Error(`tools.restrict() cannot name reserved PTC program entry "${RUN_CODE_NAME}"; restrict the tools programs call instead`)
     }
-    const known = this.names(scope).restrictable
+    const includeOwn = filter.includeOwn === true
+    const known = includeOwn ? this.names(scope).known : this.names(scope).restrictable
     const unknown = (allow ?? []).filter(name => !known.has(name))
     if (unknown.length > 0) {
-      throw new Error(`tools.restrict() names unknown inherited tool${unknown.length > 1 ? 's' : ''} ${unknown.map(n => `"${n}"`).join(', ')}; known inherited tools: ${[...known].sort().join(', ') || '(none)'}`)
+      const label = includeOwn ? 'tool' : 'inherited tool'
+      const knownLabel = includeOwn ? 'known tools' : 'known inherited tools'
+      throw new Error(`tools.restrict() names unknown ${label}${unknown.length > 1 ? 's' : ''} ${unknown.map(n => `"${n}"`).join(', ')}; ${knownLabel}: ${[...known].sort().join(', ') || '(none)'}`)
     }
     return this.layers.effect(this.ctx, layer => layer.restrictions.append(compiled), { label: 'tools.restrict()' })
   }
@@ -298,25 +314,82 @@ export class ToolsService extends Service implements ToolRegistry {
   /**
    * Resolve the deciding candidates a scope sees. Restrictions across the scope
    * chain intersect over inherited tools; the viewing scope's own contributions
-   * remain exempt. The nearest place offering a name decides it.
+   * remain exempt unless that scope's own restriction sets `includeOwn`. The
+   * nearest place offering a name decides it.
    * @param scope - the viewing scope, or undefined for the unscoped view.
    * @returns visible candidates by name.
    */
   private visible(scope: ScopeKey | undefined): Map<string, ToolCandidate> {
+    return this.read(() => this.visibleCandidates(scope))
+  }
+
+  /**
+   * The visible candidates of a scope, computed without the re-entrancy guard
+   * so one read can answer both the listing and the single-name lookup.
+   * @param scope - the viewing scope, or undefined for the unscoped view.
+   * @returns visible candidates by name.
+   */
+  private visibleCandidates(scope: ScopeKey | undefined): Map<string, ToolCandidate> {
+    const layers = this.layers.chainLayers(scope)
+    const own = this.layers.peek(scope)
+    const inherited = this.layers.global.candidates(scope)
+    for (const layer of layers) {
+      if (layer === own) continue
+      for (const [name, candidate] of layer.candidates(scope)) inherited.set(name, candidate)
+    }
+    const visible = new Map<string, ToolCandidate>()
+    for (const [name, candidate] of inherited) {
+      if (layers.every(layer => layer.admits(name, false))) visible.set(name, candidate)
+    }
+    if (own !== undefined) {
+      for (const [name, candidate] of own.candidates(scope)) {
+        // An own contribution the scope's own filter rejects leaves the
+        // inherited decision for that name standing.
+        if (!own.admits(name, true)) continue
+        visible.set(name, candidate)
+      }
+    }
+    return visible
+  }
+
+  /**
+   * Merge every contribution a scope can reach into one candidate per name,
+   * before restrictions. The nearest place offering a name decides it, so the
+   * scope's own registrations shadow the inherited ones.
+   * @param scope - the viewing scope, or undefined for the unscoped view.
+   * @returns deciding candidates by name.
+   */
+  private merged(scope: ScopeKey | undefined): Map<string, ToolCandidate> {
+    const layers = this.layers.chainLayers(scope)
+    const own = this.layers.peek(scope)
+    const merged = this.layers.global.candidates(scope)
+    for (const layer of layers) {
+      if (layer === own) continue
+      for (const [name, candidate] of layer.candidates(scope)) merged.set(name, candidate)
+    }
+    for (const [name, candidate] of own?.candidates(scope) ?? []) merged.set(name, candidate)
+    return merged
+  }
+
+  /**
+   * Read the complete registered catalog of a scope after near-scope
+   * shadowing, before restrictions and step-time conditions. Entries are
+   * projected onto the model-facing schema fields; execution and presentation
+   * callbacks are never returned and parameters are a detached copy. The
+   * catalog grants no execution admission; `getAll()` remains the sole source
+   * for the entries a model step declares.
+   * @param scope - the viewing scope (the agent); omitted selects the unscoped view.
+   * @returns one model-facing schema per registered name.
+   * @throws ToolCompositionError when the deciding scope offers several definitions under one name.
+   */
+  catalog(scope?: ScopeKey): ToolSchema[] {
     return this.read(() => {
-      const layers = this.layers.chainLayers(scope)
-      const own = this.layers.peek(scope)
-      const inherited = this.layers.global.candidates(scope)
-      for (const layer of layers) {
-        if (layer === own) continue
-        for (const [name, candidate] of layer.candidates(scope)) inherited.set(name, candidate)
+      const schemas: ToolSchema[] = []
+      for (const [name, candidate] of this.merged(scope)) {
+        const definition = resolveToolCandidate(name, candidate)
+        if (definition !== undefined) schemas.push(projectToolSchema(definition, true))
       }
-      const visible = new Map<string, ToolCandidate>()
-      for (const [name, candidate] of inherited) {
-        if (layers.every(layer => layer.admits(name))) visible.set(name, candidate)
-      }
-      for (const [name, candidate] of own?.candidates(scope) ?? []) visible.set(name, candidate)
-      return visible
+      return schemas
     })
   }
 
@@ -345,19 +418,7 @@ export class ToolsService extends Service implements ToolRegistry {
    * @throws ToolCompositionError when the deciding scope offers several definitions.
    */
   private registered(name: string, scope: ScopeKey | undefined): ToolDefinition | undefined {
-    return resolveToolCandidate(name, this.read(() => {
-      const layers = this.layers.chainLayers(scope)
-      const own = this.layers.peek(scope)
-      const owned = own?.candidate(name, scope)
-      if (owned !== undefined) return owned
-      if (!layers.every(layer => layer.admits(name))) return undefined
-      for (const layer of layers.toReversed()) {
-        if (layer === own) continue
-        const inherited = layer.candidate(name, scope)
-        if (inherited !== undefined) return inherited
-      }
-      return this.layers.global.candidate(name, scope)
-    }))
+    return this.read(() => resolveToolCandidate(name, this.visibleCandidates(scope).get(name)))
   }
 
   /**

@@ -237,19 +237,24 @@ Registration is a trusted same-process contract. The registry borrows the typed 
 
 ## `ToolRestriction` — one scope's live filter over what it inherits
 
-`ToolRestriction` applies to the tools a scope inherits: the deployment-global layer plus every ancestor scope on its chain, including the entries those scopes include from other registries. The registry compiles readonly names into private sets, intersects multiple restrictions, then overlays the scope's OWN registrations and inclusions, which stay exempt so a delegated child keeps the tools it answers through. A deny-only filter admits later unlisted inherited tools, while an allow-list excludes them. An `allow` name must be one the scope inherits, including a tool listed by the unscoped view before an Agent sees it, so a provider can add the tool later under the restriction; `deny` accepts any name, so a scope can deny a tool before anything offers it.
+`ToolRestriction` applies to the tools a scope inherits: the deployment-global layer plus every ancestor scope on its chain, including the entries those scopes include from other registries. The registry compiles readonly names into private sets and intersects multiple restrictions over inherited tools; the viewing scope's OWN registrations and inclusions are filtered only by that same scope's `includeOwn` filter, so a delegated child keeps the tools it answers through. A deny-only filter admits later unlisted inherited tools, while an allow-list excludes them. `includeOwn: true` applies the allow and deny sets to the declaring scope's own registrations and inclusions too, so those must be listed by every such allow-list and absent from every such deny-list; an ancestor's filter never masks a descendant's own registrations. An `allow` name must be one the scope inherits, including a tool listed by the unscoped view before an Agent sees it, so a provider can add the tool later under the restriction; `deny` accepts any name, so a scope can deny a tool before anything offers it. `ctx.tools.catalog(scope)` reads the model-facing schema of every registered name after near-scope shadowing, before restrictions; it detaches parameters, omits execution and presentation callbacks, and grants no visibility or execution admission.
 
 ```ts type-equiv
 /**
  * Per-scope filter over inherited tools: global and ancestor registrations,
  * including entries an ancestor includes from another registry. Restrictions
  * intersect and do not affect the restricting scope's own contributions.
+ * `includeOwn` also applies the filter to the viewing scope's own
+ * registrations and inclusions; its omission preserves the inherited-only
+ * behavior where own contributions remain visible.
  */
 interface ToolRestriction {
   /** Inherited tool names that stay visible; every other inherited tool is removed. */
   readonly allow?: readonly string[]
   /** Inherited tool names removed from visibility; a name nothing offers is accepted. */
   readonly deny?: readonly string[]
+  /** Apply the same filter to own registrations and inclusions; defaults to `false`. */
+  readonly includeOwn?: boolean
 }
 ```
 
@@ -865,16 +870,31 @@ include(registry: Pick<ToolRegistry, 'get' | 'getAll'>): () => void
 
 /**
  * Restrict inherited tools for the calling scope. Restrictions intersect;
- * the scope's own registrations and inclusions stay visible. `allow` names
- * must be ones an inherited registration or inclusion can offer; an
+ * the scope's own registrations and inclusions stay visible unless the
+ * filter sets `includeOwn`, which applies the same mask to them. `allow`
+ * names must be ones an inherited registration or inclusion can offer; an
  * inclusion contributes its unscoped entries, so a tool a provider adds to
- * Agents later can be allowed in advance. `deny` accepts any name, so a
- * scope can deny a tool before anything offers it.
- * @param filter - inherited-tool mask: `allow` (keep only) and/or `deny` (remove).
+ * Agents later can be allowed in advance. With `includeOwn`, an `allow`
+ * name may also be one this scope registers or includes itself. `deny`
+ * accepts any name, so a scope can deny a tool before anything offers it.
+ * @param filter - inherited-tool mask: `allow` (keep only) and/or `deny` (remove), with optional own inclusion.
  * @returns the exact disposer that lifts this restriction.
  * @throws Error when the context is unscoped, the filter is empty, a name is `run_code`, or an `allow` name is not inherited.
  */
 restrict(filter: ToolRestriction): () => void
+
+/**
+ * Read the complete registered catalog of a scope after near-scope
+ * shadowing, before restrictions and step-time conditions. Entries are
+ * projected onto the model-facing schema fields; execution and presentation
+ * callbacks are never returned and parameters are a detached copy. The
+ * catalog grants no execution admission; `getAll()` remains the sole source
+ * for the entries a model step declares.
+ * @param scope - the viewing scope (the agent); omitted selects the unscoped view.
+ * @returns one model-facing schema per registered name.
+ * @throws ToolCompositionError when the deciding scope offers several definitions under one name.
+ */
+catalog(scope?: ScopeKey): ToolSchema[]
 
 /**
  * Resolve one entry of the root a scope selects: a native root resolves the
