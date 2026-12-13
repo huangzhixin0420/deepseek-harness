@@ -237,19 +237,24 @@ type InferArgs<S> = InferProperties<S, []>
 
 ## `ToolRestriction` — 单个作用域对其继承内容的实时过滤器
 
-`ToolRestriction` 作用于该作用域继承来的工具：部署全局层，加上其链上的每个祖先作用域，包括这些作用域从其他注册表引入的条目。注册表将 readonly 名称编译为私有集合，对多个限制取交集，再叠加该作用域**自身**的注册和引入——后者不受约束，因此被委派的子 agent 会保留其回报所依赖的工具。仅 deny 的过滤器允许后续未列出的继承工具通过，而 allow 列表则排除它们。`allow` 中的名称必须是该作用域继承的工具名，包括无作用域视图已列出、但 Agent 尚未看到的工具，因此提供方可以之后在该限制下添加该工具；`deny` 接受任何名称，因此作用域可以在尚无任何来源提供某个工具时就拒绝它。
+`ToolRestriction` 作用于该作用域继承来的工具：部署全局层，加上其链上的每个祖先作用域，包括这些作用域从其他注册表引入的条目。注册表将 readonly 名称编译为私有集合，并对继承工具上的多个限制取交集；查看作用域**自身**的注册和引入只受同一作用域自身 `includeOwn` 过滤器的约束，因此被委派的子 agent 会保留其回报所依赖的工具。仅 deny 的过滤器允许后续未列出的继承工具通过，而 allow 列表则排除它们。`includeOwn: true` 会把 allow 与 deny 集合同样应用到声明该限制的作用域自身的注册和引入上，因此这些贡献必须被每一个此类 allow 列表列出，并被每一个此类 deny 列表排除；祖先的过滤器绝不会遮蔽后代的自身注册。`allow` 中的名称必须是该作用域继承的工具名，包括无作用域视图已列出、但 Agent 尚未看到的工具，因此提供方可以之后在该限制下添加该工具；`deny` 接受任何名称，因此作用域可以在尚无任何来源提供某个工具时就拒绝它。`ctx.tools.catalog(scope)` 读取近作用域遮蔽之后、限制之前全部已注册名称的模型可见 schema；它会分离 parameters，省略执行与展示回调，且不授予可见性或执行准入。
 
 ```ts type-equiv
 /**
  * Per-scope filter over inherited tools: global and ancestor registrations,
  * including entries an ancestor includes from another registry. Restrictions
  * intersect and do not affect the restricting scope's own contributions.
+ * `includeOwn` also applies the filter to the viewing scope's own
+ * registrations and inclusions; its omission preserves the inherited-only
+ * behavior where own contributions remain visible.
  */
 interface ToolRestriction {
   /** Inherited tool names that stay visible; every other inherited tool is removed. */
   readonly allow?: readonly string[]
   /** Inherited tool names removed from visibility; a name nothing offers is accepted. */
   readonly deny?: readonly string[]
+  /** Apply the same filter to own registrations and inclusions; defaults to `false`. */
+  readonly includeOwn?: boolean
 }
 ```
 
@@ -867,16 +872,31 @@ include(registry: Pick<ToolRegistry, 'get' | 'getAll'>): () => void
 
 /**
  * Restrict inherited tools for the calling scope. Restrictions intersect;
- * the scope's own registrations and inclusions stay visible. `allow` names
- * must be ones an inherited registration or inclusion can offer; an
+ * the scope's own registrations and inclusions stay visible unless the
+ * filter sets `includeOwn`, which applies the same mask to them. `allow`
+ * names must be ones an inherited registration or inclusion can offer; an
  * inclusion contributes its unscoped entries, so a tool a provider adds to
- * Agents later can be allowed in advance. `deny` accepts any name, so a
- * scope can deny a tool before anything offers it.
- * @param filter - inherited-tool mask: `allow` (keep only) and/or `deny` (remove).
+ * Agents later can be allowed in advance. With `includeOwn`, an `allow`
+ * name may also be one this scope registers or includes itself. `deny`
+ * accepts any name, so a scope can deny a tool before anything offers it.
+ * @param filter - inherited-tool mask: `allow` (keep only) and/or `deny` (remove), with optional own inclusion.
  * @returns the exact disposer that lifts this restriction.
  * @throws Error when the context is unscoped, the filter is empty, a name is `run_code`, or an `allow` name is not inherited.
  */
 restrict(filter: ToolRestriction): () => void
+
+/**
+ * Read the complete registered catalog of a scope after near-scope
+ * shadowing, before restrictions and step-time conditions. Entries are
+ * projected onto the model-facing schema fields; execution and presentation
+ * callbacks are never returned and parameters are a detached copy. The
+ * catalog grants no execution admission; `getAll()` remains the sole source
+ * for the entries a model step declares.
+ * @param scope - the viewing scope (the agent); omitted selects the unscoped view.
+ * @returns one model-facing schema per registered name.
+ * @throws ToolCompositionError when the deciding scope offers several definitions under one name.
+ */
+catalog(scope?: ScopeKey): ToolSchema[]
 
 /**
  * Resolve one entry of the root a scope selects: a native root resolves the

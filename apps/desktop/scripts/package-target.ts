@@ -26,6 +26,7 @@ import { desktopBuildCommitEnvironment, readDesktopBuildCommit, resolveDesktopBu
 import { requireDesktopToolchain } from './desktop-toolchain-preflight.ts'
 import { nativeBuildEnvironment } from './native-package-builds.mjs'
 import { withMacOSNotarizationProxy } from './macos-notarization-proxy.ts'
+import { CUSTOM_CORE_DIRECTORY, replaceWindowsCustomCore } from './replace-windows-custom-core.ts'
 
 const APP_ROOT = resolve(import.meta.dirname, '..')
 const REPOSITORY_ROOT = resolve(APP_ROOT, '..', '..')
@@ -539,6 +540,14 @@ export async function packageTarget(
       '--pack-destination',
       buildPaths.packedLandlock,
     ], buildEnv, REPOSITORY_ROOT)
+    if (invocation.unsigned && target.platform === 'win32') {
+      // The controlled core replaces the official tarballs of the dsh family, so the runtime carries
+      // the reviewed bytes instead of the ones the workspace build produced.
+      replaceWindowsCustomCore({
+        packedDsh: buildPaths.packedDsh,
+        sourceDirectory: join(APP_ROOT, 'resources', CUSTOM_CORE_DIRECTORY),
+      })
+    }
   }
   const prepareRuntime = () => executePreparation(
     ['run', 'prepare:runtime', ...(signPrimaryRuntime ? ['--defer-primary-runtime-smoke'] : [])], downloadEnv)

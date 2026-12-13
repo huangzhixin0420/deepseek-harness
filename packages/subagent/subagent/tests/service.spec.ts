@@ -602,6 +602,37 @@ describe('subagent descriptors', () => {
       .toBeUndefined()
   })
 
+  it('persists the own-registration tool filter through a descriptor round trip', () => {
+    const stored: unknown = JSON.parse(JSON.stringify({
+      version: SUBAGENT_DESCRIPTOR_VERSION,
+      mode: 'continuable',
+      provider: 'spawn',
+      label: 'own-scoped child',
+      toolFilter: { allow: ['read'], includeOwn: true },
+    }))
+    expect(foldSubagentDescriptor([event(stored)])).toEqual({
+      version: SUBAGENT_DESCRIPTOR_VERSION,
+      mode: 'continuable',
+      provider: 'spawn',
+      label: 'own-scoped child',
+      toolFilter: { allow: ['read'], includeOwn: true },
+    })
+    expect(foldSubagentDescriptor([event({
+      version: SUBAGENT_DESCRIPTOR_VERSION,
+      mode: 'continuable',
+      provider: 'spawn',
+      label: 'inherited-only child',
+      toolFilter: { deny: ['bash'], includeOwn: false },
+    })])).toMatchObject({ toolFilter: { deny: ['bash'], includeOwn: false } })
+    expect(foldSubagentDescriptor([event({
+      version: SUBAGENT_DESCRIPTOR_VERSION,
+      mode: 'continuable',
+      provider: 'spawn',
+      label: 'absent flag child',
+      toolFilter: { deny: ['bash'] },
+    })])).toMatchObject({ toolFilter: { deny: ['bash'] } })
+  })
+
   it.each([
     ['string payload', 'invalid', 'payload must be an object'],
     ['null payload', null, 'payload must be an object'],
@@ -709,6 +740,13 @@ describe('subagent descriptors', () => {
       label: 'l',
       toolFilter: { deny: [7] },
     }, 'toolFilter.deny must be an array of strings'],
+    ['non-boolean includeOwn', {
+      version: SUBAGENT_DESCRIPTOR_VERSION,
+      mode: 'continuable',
+      provider: 'spawn',
+      label: 'l',
+      toolFilter: { deny: ['bash'], includeOwn: 'yes' },
+    }, 'toolFilter.includeOwn must be a boolean'],
   ])('rejects a malformed persisted descriptor: %s', (_case, data, detail) => {
     expect(() => foldSubagentDescriptor([event(data)])).toThrow(detail)
   })
