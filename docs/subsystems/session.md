@@ -1319,6 +1319,20 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 @Remote({ mode: 'stream' }) follow(request: SessionFollowRequest, signal: AbortSignal): AsyncIterable<SessionFollowFrame>
 
 /**
+ * Start background activation of one cold Session after its opening snapshot.
+ *
+ * An ordinary Session that is live or already preparing needs no second cut:
+ * the receipt only reports admission, so this entry point answers it directly
+ * instead of reading an observation the opening or an earlier call already
+ * handed to preparation. The caller's cancellation still wins over that
+ * receipt.
+ * @param request - durable address of the Session to activate.
+ * @param signal - cancellation for the opening observation read.
+ * @returns the admission receipt, returned without waiting for Agent preparation.
+ */
+@Remote('activate') async activate(request: SessionActivateRequest, signal: AbortSignal): Promise<SessionActivateValue>
+
+/**
  * Read exact projections, returning cached hints only when migration is required.
  * @param request - Session whose current values are required.
  * @param signal - cancellation for the Session read.
@@ -1389,6 +1403,28 @@ getStates(data: ReadonlySessionData, keys?: SessionStateKeySelection): SessionSt
  * @returns the decoded states with `asOfSeq` at the lowest served row, or `undefined` when no key decodes.
  */
 getStatesFromCache( _header: SessionHeader, _keys?: SessionStateKeySelection, _options?: { readonly acceptLowerFormatVersion?: boolean }, ): SessionStateSnapshot | undefined
+
+/**
+ * The stored seq a window restore over \`rows\` must start at; see
+ * {@link SessionStateRegistry.restoreFloor}. A caller that holds no live
+ * Session uses it to size one tail read before folding a stored log suffix.
+ * @param rows - stored rows for one Session, from the projection cache.
+ * @returns the tail read's base seq, or \`undefined\` when no live unit needs folding.
+ */
+windowRestoreFloor(rows: SessionStoredStateRows): SessionLogOffset | undefined
+
+/**
+ * Fold one stored log suffix over its checkpoint for a read that never holds a
+ * live Session; see {@link SessionStateRegistry.restoreFromWindow}. The fold is
+ * pure: it installs no cell and leaves every live generation unchanged.
+ * @param rows - stored rows for the Session, from the projection cache.
+ * @param events - stored events with \`seq >= baseSeq\`, in seq order.
+ * @param baseSeq - the seq \`events\` starts at.
+ * @param header - immutable metadata for the Session being restored.
+ * @param inheritedEventCount - exact fork-inherited prefix length for unit initialization.
+ * @returns the states at the supplied log end plus the rows to write back.
+ */
+restoreWindowFromCheckpoint( rows: SessionStoredStateRows, events: readonly SessionEvent[], baseSeq: SessionLogOffset, header: SessionHeader, inheritedEventCount: SessionLogOffset, ): { states: SessionStateSnapshot; rows: SessionStoredStateRows }
 
 /**
  * Validate a new Session's header and seed and create its storage.
