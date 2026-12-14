@@ -514,6 +514,38 @@ export abstract class SessionDataService extends Service {
   }
 
   /**
+   * The stored seq a window restore over \`rows\` must start at; see
+   * {@link SessionStateRegistry.restoreFloor}. A caller that holds no live
+   * Session uses it to size one tail read before folding a stored log suffix.
+   * @param rows - stored rows for one Session, from the projection cache.
+   * @returns the tail read's base seq, or \`undefined\` when no live unit needs folding.
+   */
+  windowRestoreFloor(rows: SessionStoredStateRows): SessionLogOffset | undefined {
+    return this.states.restoreFloor(rows)
+  }
+
+  /**
+   * Fold one stored log suffix over its checkpoint for a read that never holds a
+   * live Session; see {@link SessionStateRegistry.restoreFromWindow}. The fold is
+   * pure: it installs no cell and leaves every live generation unchanged.
+   * @param rows - stored rows for the Session, from the projection cache.
+   * @param events - stored events with \`seq >= baseSeq\`, in seq order.
+   * @param baseSeq - the seq \`events\` starts at.
+   * @param header - immutable metadata for the Session being restored.
+   * @param inheritedEventCount - exact fork-inherited prefix length for unit initialization.
+   * @returns the states at the supplied log end plus the rows to write back.
+   */
+  restoreWindowFromCheckpoint(
+    rows: SessionStoredStateRows,
+    events: readonly SessionEvent[],
+    baseSeq: SessionLogOffset,
+    header: SessionHeader,
+    inheritedEventCount: SessionLogOffset,
+  ): { states: SessionStateSnapshot; rows: SessionStoredStateRows } {
+    return this.states.restoreFromWindow(rows, events, baseSeq, header, inheritedEventCount)
+  }
+
+  /**
    * Validate a new Session's header and seed and create its storage.
    * @param header - complete new header supplied by the caller.
    * @param options - seed, inherited cut, fork parent, and cancellation.
