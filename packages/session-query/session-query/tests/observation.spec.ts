@@ -17,6 +17,8 @@ import type {
   SessionHandle,
   SessionHandleReadOptions,
   SessionHandleReadResult,
+  SessionHandleTailReadResult,
+  SessionPersistenceOpenOptions,
   SessionPersistenceSnapshot,
   SessionPersistenceStatOptions,
 } from '@deepseek-ai/dsh-session-persistence'
@@ -32,6 +34,8 @@ declare module '@deepseek-ai/dsh-session-projection/types' {
     testColdLateMessages: number
     testObservedEvents: number
     testStoppedUnit: number
+    /** Window test unit: prompts folded through a seq. */
+    windowPrompts: number
   }
 }
 
@@ -66,12 +70,18 @@ interface StoredEntry {
   header: SessionHeader
   events: SessionEvent[]
   revision: string
+  /** Header-only format classification served by `stat`; `current` when omitted. */
+  formatStatus?: 'current' | 'migration-required'
 }
 
 interface StubCounters {
   stat: number
   open: number
   read: number
+  /** Tail reads issued by windowed cold observations. */
+  readTail?: number
+  /** Opens that asked the backend to defer the body decode. */
+  deferredOpen?: number
 }
 
 interface StubHooks {
@@ -85,6 +95,12 @@ interface StubHooks {
   readFailure?: unknown
   /** Replaces the stat result. */
   statFailure?: unknown
+  /** Replaces every tail read result. */
+  readTailFailure?: unknown
+  /** Omits `readTail` from the handle, as a backend without a tail decoder does. */
+  omitReadTail?: boolean
+  /** Intercepts every tail read for assertions before it resolves. */
+  onReadTail?: (maxEvents: number) => void
 }
 
 /** Object-stub persistence: the members the observation reader touches, plus `create` and write handles for the mounted provider. */
@@ -110,10 +126,16 @@ function stubPersistence(
     return Promise.resolve({
       header: structuredClone(entry.header),
       revision: brandString<SessionPersistenceRevision>(entry.revision),
+      ...entry.formatStatus === undefined ? {} : { formatStatus: entry.formatStatus },
     })
   }
-  const open = (id: SessionIdType, access: SessionAccess): Promise<SessionHandle> => {
+  const open = (
+    id: SessionIdType,
+    access: SessionAccess,
+    options?: SessionPersistenceOpenOptions,
+  ): Promise<SessionHandle> => {
     counters.open += 1
+    if (options?.deferEvents === true) counters.deferredOpen = (counters.deferredOpen ?? 0) + 1
     const entry = store.get(id)
     if (entry === undefined) return Promise.reject(new SessionPersistenceNotFoundError(id))
     const handle: SessionHandle = {
@@ -136,6 +158,24 @@ function stubPersistence(
         const events = structuredClone(entry.events)
         hooks.onReadResult?.(events)
         return Promise.resolve({ eventState: 'detached', events })
+      },
+      ...hooks.omitReadTail === true ? {} : {
+        readTail: (maxEvents: number): Promise<SessionHandleTailReadResult> => {
+          counters.readTail = (counters.readTail ?? 0) + 1
+          hooks.onReadTail?.(maxEvents)
+          if (hooks.readTailFailure !== undefined) {
+            // oxlint-disable-next-line typescript/prefer-promise-reject-errors
+            return Promise.reject(hooks.readTailFailure)
+          }
+          const logLength = entry.events.length
+          const start = Math.max(0, logLength - maxEvents)
+          return Promise.resolve({
+            eventState: 'detached',
+            events: structuredClone(entry.events.slice(start)),
+            logLength: SessionLogOffset(logLength),
+            baseSeq: SessionLogOffset(start),
+          })
+        },
       },
       append: (events) => {
         if (access !== 'write') return Promise.reject(new SessionReadOnlyError(id, 'append'))
@@ -1042,6 +1082,254 @@ describe('SessionObservationReader Session data', () => {
     }))
     using observed = await new SessionObservationReader(ctx).read(meta.id, { projectionMode: 'none' })
     expect(observed.source).toBe('live')
+    await ctx.fiber.dispose()
+  })
+})
+
+/** One test-controlled checkpoint row, as the projection cache hands it to the State Map. */
+interface WindowRow {
+  readonly ver: number
+  readonly seq: SessionSeq
+  readonly val: unknown
+}
+
+/** A stored log of `turns` complete turns, three events each, ending on `turn/end`. */
+function windowLog(turns: number): SessionEvent[] {
+  const events: SessionEvent[] = []
+  for (let turn = 1; turn <= turns; turn++) {
+    events.push({ type: 'turn/start', seq: SessionSeq(events.length), time: events.length + 1, data: { turn } })
+    events.push(messageEvent(events.length, `prompt ${String(turn)}`))
+    events.push({
+      type: 'turn/end',
+      seq: SessionSeq(events.length),
+      time: events.length + 1,
+      data: { turn, reason: { kind: 'completed' } },
+    })
+  }
+  return events
+}
+
+/** The number of user-message events folded through `seq`. */
+function promptsThrough(events: readonly SessionEvent[], seq: number): number {
+  let count = 0
+  for (const event of events) {
+    if (event.seq > seq) break
+    if (event.type === 'user/message') count += 1
+  }
+  return count
+}
+
+/** A checkpoint for the window test units at `seq`. */
+function checkpointRows(events: readonly SessionEvent[], seq: number): Record<string, WindowRow> {
+  return { windowPrompts: { ver: 1, seq: SessionSeq(seq), val: promptsThrough(events, seq) } }
+}
+
+/**
+ * Register the window test unit: a persisted counter of user messages.
+ * @param ctx - test context with the step/state services mounted.
+ */
+async function registerWindowUnits(ctx: Context): Promise<void> {
+  await ctx.sessionProjections.register({
+    key: 'windowPrompts',
+    stateVersion: 1,
+    stateSchema: z.number(),
+    init: () => 0,
+    apply: (state: number, event: SessionEvent) => event.type === 'user/message' ? state + 1 : state,
+    wire: { viewSchema: z.number(), view: (state: number) => state },
+  })
+}
+
+/**
+ * A reader context with the persistence stub and a projection-cache stub whose
+ * only job is to serve one checkpoint's rows for the header's lifecycle.
+ * @param store - stored entries served by the persistence stub.
+ * @param counters - call counters the caller asserts on.
+ * @param hooks - persistence stub hooks.
+ * @param rows - checkpoint rows served for every header.
+ * @returns the ready context.
+ */
+async function windowContext(
+  store: Map<SessionIdType, StoredEntry>,
+  counters: StubCounters,
+  hooks: StubHooks = {},
+  rows: (header: SessionHeader) => Record<string, WindowRow> | undefined = () => undefined,
+): Promise<Context> {
+  const ctx = await readerContext()
+  ctx.provide('sessionPersistence', stubPersistence(store, counters, hooks))
+  ctx.provide('sessionProjectionCache', {
+    checkpointRowsForHeader: (header: SessionHeader) => rows(header),
+    checkpointRowsFor: () => undefined,
+  } as never)
+  return ctx
+}
+
+describe('SessionObservationReader trailing window', () => {
+  it('serves the same cut and projections as the complete read without decoding the log', async () => {
+    const events = windowLog(200)
+    const meta = header('window-equal')
+    const store = new Map([[meta.id, { header: meta, events, revision: 'r1' }]])
+    const counters: StubCounters = { stat: 0, open: 0, read: 0 }
+    const ctx = await windowContext(store, counters, {}, () => checkpointRows(events, 100))
+    await registerWindowUnits(ctx)
+    const reader = new SessionObservationReader(ctx)
+
+    using windowed = await reader.read(meta.id, { window: {} })
+    expect(windowed.source).toBe('window')
+    expect(windowed.events).toHaveLength(500)
+    expect(windowed.events[0]?.seq).toBe(100)
+    expect(windowed.cursor).toBe(599)
+    expect(windowed.projections?.asOfSeq).toBe(599)
+    expect(windowed.projections?.values.windowPrompts).toBe(200)
+    // One deferred open and one tail read; the complete log was never decoded.
+    expect(counters.deferredOpen).toBe(1)
+    expect(counters.readTail).toBe(1)
+    expect(counters.read).toBe(0)
+
+    using complete = await reader.read(meta.id)
+    expect(complete.source).toBe('prepared')
+    expect(complete.events.slice(complete.events.length - windowed.events.length).map(event => event.seq))
+      .toEqual(windowed.events.map(event => event.seq))
+    expect(complete.projections?.values.windowPrompts).toBe(windowed.projections?.values.windowPrompts)
+    expect(complete.projections?.asOfSeq).toBe(windowed.projections?.asOfSeq)
+    expect(counters.read).toBe(1)
+    await ctx.fiber.dispose()
+  })
+
+  it('widens the window to reach a checkpoint floor below the default budget', async () => {
+    const events = windowLog(200)
+    const meta = header('window-widen')
+    const store = new Map([[meta.id, { header: meta, events, revision: 'r1' }]])
+    const counters: StubCounters = { stat: 0, open: 0, read: 0 }
+    const ctx = await windowContext(store, counters, {}, () => checkpointRows(events, 450))
+    await registerWindowUnits(ctx)
+    // A 100-event budget with a checkpoint at seq 450: the window must start at 450.
+    const reader = new SessionObservationReader(ctx, 5, 100)
+
+    using windowed = await reader.read(meta.id, { window: {} })
+    expect(windowed.source).toBe('window')
+    expect(windowed.events).toHaveLength(150)
+    expect(windowed.events[0]?.seq).toBe(450)
+    expect(windowed.projections?.values.windowPrompts).toBe(200)
+    expect(counters.readTail).toBe(2)
+    await ctx.fiber.dispose()
+  })
+
+  it('falls back to the complete read when no unit has a usable checkpoint row', async () => {
+    const events = windowLog(200)
+    const meta = header('window-no-checkpoint')
+    const store = new Map([[meta.id, { header: meta, events, revision: 'r1' }]])
+    const counters: StubCounters = { stat: 0, open: 0, read: 0 }
+    const ctx = await windowContext(store, counters)
+    await registerWindowUnits(ctx)
+
+    using observed = await new SessionObservationReader(ctx).read(meta.id, { window: {} })
+    expect(observed.source).toBe('prepared')
+    expect(observed.events).toHaveLength(600)
+    expect(observed.projections?.values.windowPrompts).toBe(200)
+    expect(counters.readTail).toBeUndefined()
+    await ctx.fiber.dispose()
+  })
+
+  it('falls back when the stored tail would need synthetic closers', async () => {
+    const events = windowLog(200)
+    // Leave the last turn open: only the complete scan can append its closers.
+    events.push({ type: 'turn/start', seq: SessionSeq(events.length), time: events.length + 1, data: { turn: 201 } })
+    const meta = header('window-open-turn')
+    const store = new Map([[meta.id, { header: meta, events, revision: 'r1' }]])
+    const counters: StubCounters = { stat: 0, open: 0, read: 0 }
+    const ctx = await windowContext(store, counters, {}, () => checkpointRows(events, 500))
+    await registerWindowUnits(ctx)
+
+    using observed = await new SessionObservationReader(ctx).read(meta.id, { window: {} })
+    expect(observed.source).toBe('prepared')
+    expect(counters.readTail).toBe(1)
+    expect(counters.read).toBe(1)
+    await ctx.fiber.dispose()
+  })
+
+  it('falls back for a historical generation, a seeded fork, and a backend without a tail decoder', async () => {
+    const events = windowLog(200)
+    const rows = () => checkpointRows(events, 500)
+
+    const legacy = header('window-legacy')
+    const legacyStore = new Map([[legacy.id, {
+      header: legacy, events, revision: 'r1', formatStatus: 'migration-required' as const,
+    }]])
+    const legacyCounters: StubCounters = { stat: 0, open: 0, read: 0 }
+    const legacyCtx = await windowContext(legacyStore, legacyCounters, {}, rows)
+    await registerWindowUnits(legacyCtx)
+    using legacyCut = await new SessionObservationReader(legacyCtx).read(legacy.id, { window: {} })
+    expect(legacyCut.source).toBe('prepared')
+    expect(legacyCounters.deferredOpen).toBeUndefined()
+    await legacyCtx.fiber.dispose()
+
+    const seeded = { ...header('window-seeded'), isSeeded: true }
+    const seededStore = new Map([[seeded.id, { header: seeded, events, revision: 'r1' }]])
+    const seededCounters: StubCounters = { stat: 0, open: 0, read: 0 }
+    const seededCtx = await windowContext(seededStore, seededCounters, {}, rows)
+    await registerWindowUnits(seededCtx)
+    using seededCut = await new SessionObservationReader(seededCtx).read(seeded.id, { window: {} })
+    expect(seededCut.source).toBe('prepared')
+    await seededCtx.fiber.dispose()
+
+    const plain = header('window-plain')
+    const plainStore = new Map([[plain.id, { header: plain, events, revision: 'r1' }]])
+    const plainCounters: StubCounters = { stat: 0, open: 0, read: 0 }
+    const plainCtx = await windowContext(plainStore, plainCounters, { omitReadTail: true }, rows)
+    await registerWindowUnits(plainCtx)
+    using plainCut = await new SessionObservationReader(plainCtx).read(plain.id, { window: {} })
+    // The deferred open happened, but the window cannot be served without a tail decoder.
+    expect(plainCut.source).toBe('prepared')
+    expect(plainCounters.deferredOpen).toBe(1)
+    expect(plainCounters.read).toBe(1)
+    await plainCtx.fiber.dispose()
+  })
+
+  it('serves a window whose required keys the checkpoint proves and falls back otherwise', async () => {
+    const events = windowLog(200)
+    const meta = header('window-required')
+    const store = new Map([[meta.id, { header: meta, events, revision: 'r1' }]])
+    const counters: StubCounters = { stat: 0, open: 0, read: 0 }
+    const ctx = await windowContext(store, counters, {}, () => checkpointRows(events, 500))
+    await registerWindowUnits(ctx)
+    const reader = new SessionObservationReader(ctx)
+
+    using proved = await reader.read(meta.id, { window: { requiredKeys: ['windowPrompts'] } })
+    expect(proved.source).toBe('window')
+    expect(proved.projections?.values.windowPrompts).toBe(promptsThrough(events, 599))
+    proved[Symbol.dispose]()
+
+    // An unpublished required key may carry a prefix transition the window never
+    // saw, so the complete read must serve (and report) it instead.
+    using missing = await reader.read(meta.id, { window: { requiredKeys: ['notRegistered'] } })
+    expect(missing.source).toBe('prepared')
+    expect(missing.projections?.values.windowPrompts).toBe(promptsThrough(events, 599))
+
+    // Required values contradict a projection-free read; the complete path serves them.
+    using contradictory = await reader.read(meta.id, { projectionMode: 'none', window: { requiredKeys: ['windowPrompts'] } })
+    expect(contradictory.source).toBe('prepared')
+    await ctx.fiber.dispose()
+  })
+
+  it('serves a window without projections and narrows its data view to the window', async () => {
+    const events = windowLog(200)
+    const meta = header('window-no-projections')
+    const store = new Map([[meta.id, { header: meta, events, revision: 'r1' }]])
+    const counters: StubCounters = { stat: 0, open: 0, read: 0 }
+    const ctx = await windowContext(store, counters)
+    const reader = new SessionObservationReader(ctx)
+
+    using windowed = await reader.read(meta.id, { projectionMode: 'none', window: {} })
+    expect(windowed.source).toBe('window')
+    expect(windowed.projections).toBeUndefined()
+    expect(windowed.events).toHaveLength(500)
+    expect(windowed.data.seq).toBe(600)
+    expect(windowed.data.getState('windowPrompts')).toBeUndefined()
+    expect(windowed.data.snapshotEvents(SessionLogOffset(100), SessionLogOffset(600))).toHaveLength(500)
+    expect(() => windowed.data.eventAt(SessionSeq(0))).toThrow('starts at seq 100')
+    await expect(windowed.data.readEvents(SessionLogOffset(0), SessionLogOffset(600))).rejects.toThrow('starts at seq 100')
+    await expect(windowed.data.fork(brandString<SessionId>('window-child'), { at: SessionSeq(599) }))
+      .rejects.toThrow('cannot fork')
     await ctx.fiber.dispose()
   })
 })
