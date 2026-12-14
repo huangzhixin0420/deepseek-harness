@@ -660,6 +660,8 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
   SessionReferenceInput: 'session-reference.md',
   SessionAttachmentRequest: 'session.md',
   SessionAttachmentValue: 'session.md',
+  SessionActivateRequest: 'session.md',
+  SessionActivateValue: 'session.md',
   SessionCancelRequest: 'session.md',
   SessionCancelValue: 'session.md',
   SessionControlFrame: 'session.md',
@@ -1296,6 +1298,7 @@ export const FOUNDATION_TYPE_NAMES: ReadonlySet<string> = new Set([
 
 /** Project types deliberately documented outside the subsystems catalog. */
 export const TYPE_LINK_EXEMPTIONS: Readonly<Record<string, string>> = {
+  SessionStoredStateRows: 'packages/core/session-data/README.md',
   RemoteConfigSnapshot: 'packages/boot/remote-config/README.md',
   AnyConnectorAccountView: 'generic connector account view is owned by packages/client/ui-connector-account/README.md',
   ConnectorAccountRegistration: 'Plugins page account registration is owned by packages/client/ui-connector-account/README.md',
