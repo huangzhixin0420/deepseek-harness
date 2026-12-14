@@ -154,6 +154,12 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
     useProjection: UseProjection
     /** Whether the current Peer may call `action` on this Session resource. */
     useAccess: (action: RemoteEndpoint) => boolean
+    /**
+     * Ask the Host to activate the bound Session in the background once its
+     * opening snapshot is rendered. Idempotent per Session stream; a direct
+     * subagent transport never activates, and the absent binding is a no-op.
+     */
+    activate?: () => void
   }
 
   interface SessionMaybeStandardProps {
@@ -215,6 +221,12 @@ export interface SessionSourceDescriptor<
   readonly keyedHooks?: KeyedHooks
   readonly props?: Props
   /**
+   * Stable prop values projected while no Session is bound, so an absent
+   * binding keeps a callable or inert default instead of `undefined`.
+   * Declared members without an entry project as `undefined`.
+   */
+  readonly absentProps?: Partial<SessionSourceRecord<NoInfer<Props>, unknown>>
+  /**
    * Resolve every declared member for one Session binding.
    * @param binding - Controller-owned Session binding.
    * @returns all declared bare sources and stable props.
@@ -236,6 +248,7 @@ interface RuntimeSessionSourceDescriptor {
   readonly hooks?: readonly string[]
   readonly keyedHooks?: readonly string[]
   readonly props?: readonly string[]
+  readonly absentProps?: Readonly<Record<string, unknown>>
   resolve(binding: SessionBinding): RuntimeSessionSourceContribution
 }
 
@@ -255,17 +268,21 @@ interface BindingSource extends HostObservable<StandardSourceBinding> {
 const BUILTIN_SOURCE = {
   hooks: ['session'],
   keyedHooks: ['projection'],
-  props: ['sessionId'],
+  props: ['sessionId', 'activate'],
+  absentProps: { activate: noopActivate },
   resolve: binding => ({
     hooks: { session: binding.session },
     keyedHooks: { projection: key => binding.session.projections.faceOf(key) },
-    props: { sessionId: binding.sessionId },
+    props: { sessionId: binding.sessionId, activate: () => { binding.session.activate() } },
   }),
 } satisfies SessionSourceDescriptor<
   readonly ['session'],
   readonly ['projection'],
-  readonly ['sessionId']
+  readonly ['sessionId', 'activate']
 >
+
+/** Absent-binding activation default: no Session exists, so nothing is activated. */
+function noopActivate(): void {}
 
 /** Session-scoped source roster and renderer adapter. */
 export class UiSession extends Service {
@@ -535,7 +552,7 @@ export class UiSession extends Service {
     for (const descriptor of this.descriptors) {
       declareAbsent('hook', hooks, descriptor.hooks, finalProps)
       declareAbsent('keyed hook', keyedHooks, descriptor.keyedHooks, finalProps)
-      declareAbsent('prop', props, descriptor.props, finalProps)
+      declareAbsent('prop', props, descriptor.props, finalProps, descriptor.absentProps)
     }
     return { key: undefined, hooks, keyedHooks, props }
   }
@@ -592,13 +609,14 @@ function copyDeclared<T>(
 
 function declareAbsent(
   kind: StandardMemberKind,
-  target: Record<string, undefined>,
+  target: Record<string, unknown>,
   declared: readonly string[] | undefined,
   finalProps: Set<string>,
+  absentProps?: Readonly<Record<string, unknown>>,
 ): void {
   for (const name of declared ?? []) {
     claimStandardProp(kind, name, finalProps)
-    target[name] = undefined
+    target[name] = absentProps !== undefined && name in absentProps ? absentProps[name] : undefined
   }
 }
 
