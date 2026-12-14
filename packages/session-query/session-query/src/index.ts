@@ -43,6 +43,7 @@ import type {
 import {
   SESSION_QUERY_DEFAULT_PERSISTED_INSPECT_CONCURRENCY,
   SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE,
+  SESSION_QUERY_DEFAULT_WINDOW_EVENTS,
   SESSION_QUERY_READ_WINDOW_MAX,
   SessionQueryError,
   type Config,
@@ -69,6 +70,8 @@ export type { Config, SessionQueryErrorCode } from './config.ts'
 export {
   SESSION_QUERY_DEFAULT_PERSISTED_INSPECT_CONCURRENCY,
   SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE,
+  SESSION_QUERY_DEFAULT_WINDOW_EVENTS,
+  SESSION_QUERY_OPENING_YIELD_MS,
   SESSION_QUERY_READ_WINDOW_MAX,
   SessionQueryError,
 } from './config.ts'
@@ -132,8 +135,15 @@ export abstract class SessionQueryEngine extends Service {
         'SESSION_QUERY_INVALID_CONFIG',
       )
     }
+    const windowEvents = config.windowEvents ?? SESSION_QUERY_DEFAULT_WINDOW_EVENTS
+    if (!Number.isSafeInteger(windowEvents) || windowEvents < 1) {
+      throw new SessionQueryError(
+        'session-query: windowEvents must be a positive safe integer',
+        'SESSION_QUERY_INVALID_CONFIG',
+      )
+    }
     this._corpus = new SessionCorpus(ctx, persistedReadConcurrency)
-    this._observations = new SessionObservationReader(ctx, preparedSessionCacheSize)
+    this._observations = new SessionObservationReader(ctx, preparedSessionCacheSize, windowEvents)
   }
 
   /** Register the Session-list metadata projection for this service's lifetime. */
