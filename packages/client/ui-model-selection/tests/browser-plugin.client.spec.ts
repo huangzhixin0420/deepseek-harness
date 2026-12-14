@@ -147,14 +147,19 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
       return () => { contribution = undefined }
     },
   })
-  const seats = new Map<string, {
-    inject: ((sessionId: SessionId) => ModelSelectInjected) | undefined
-    locale: string | undefined
-  }>()
+  type Registered = {
+    name: string
+    id?: string
+    order?: number
+    locale?: string
+    inject?: (sessionId: SessionId) => unknown
+    component?: unknown
+  }
+  const seats = new Map<string, Registered>()
   ctx.provide('slots', {
     inject(_name: string, callback: () => () => void) { return callback() },
-    register(options: { name: string; locale?: string; inject?: (sessionId: SessionId) => ModelSelectInjected }) {
-      seats.set(options.name, { inject: options.inject, locale: options.locale })
+    register(options: Registered, component?: unknown) {
+      seats.set(options.name, { ...options, component })
       return () => { seats.delete(options.name) }
     },
   })
@@ -215,7 +220,11 @@ async function bench(locale: 'zh' | 'en' = 'zh') {
       if (ui.kind !== 'popupSelect') throw new Error('expected the popupSelect kind')
       return ui
     },
-    seat: () => seats.get('conversation.input.model')!,
+    seat: () => seats.get('conversation.input.model')! as unknown as {
+      inject: ((sessionId: SessionId) => ModelSelectInjected) | undefined
+      locale?: string
+    },
+    header: () => seats.get('conversation.session.header.actions'),
     hostCurrent: () => selected,
     rejectSelection: () => {
       selectionFailure = new RemoteError('session/writer-held', 'writer held', { sessionId: sid('owned') })
@@ -705,4 +714,111 @@ it.each([false, true])('reports accepted switches with blank=%s and no refused s
     await face.select({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
     expect(b.track).not.toHaveBeenCalled()
   } finally { await scope.fiber.dispose(); await b.ctx.fiber.dispose() }
+})
+
+describe('ui-model-selection subagent model seat', () => {
+  it('leaves the session header without a model seat', async () => {
+    const b = await bench()
+    try {
+      expect(b.header()).toBeUndefined()
+    } finally {
+      await b.ctx.fiber.dispose()
+    }
+  })
+
+  it('renders the addressed subagent seat as read-only over its recorded request route', async () => {
+    const b = await bench()
+    try {
+      b.mint('child')
+      // One-shot children keep the composer seat without an Agent-bound selection.
+      b.address(sid('child'), 'one-shot')
+      const face = b.seat().inject!(sid('child'))
+      expect(face.available).toBe(false)
+      const store = face.directory
+      await vi.waitFor(() => { expect(store.getSnapshot().status).toBe('ready') })
+      // Not started yet: no route is named, and this Session resolves no Host
+      // default either, so neither field invents a model.
+      expect(store.getSnapshot().used).toBeNull()
+      expect(store.getSnapshot().current).toBeNull()
+      b.setProjected(sid('child'), {
+        lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+        next: null,
+      })
+      await vi.waitFor(() => {
+        expect(store.getSnapshot().used).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-pro' })
+      })
+      const calls = { ...b.calls }
+      // A recorded switch stays pending until its request header lands; only
+      // the route that actually ran is named.
+      b.setProjected(sid('child'), {
+        lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+        next: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+      })
+      await vi.waitFor(() => {
+        expect(store.getSnapshot().current).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
+      })
+      expect(store.getSnapshot().used).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-pro' })
+      expect(b.calls).toEqual(calls)
+    } finally {
+      await b.ctx.fiber.dispose()
+    }
+  })
+
+  it('derives used from lastUsed while current keeps naming the intent', async () => {
+    const b = await bench()
+    try {
+      b.mint('main')
+      const store = b.seat().inject!(sid('main')).directory
+      await vi.waitFor(() => { expect(store.getSnapshot().status).toBe('ready') })
+      // A Session that has issued no request names an intent, never a route.
+      expect(store.getSnapshot().current).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
+      expect(store.getSnapshot().used).toBeNull()
+      b.setProjected(sid('main'), {
+        lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+        next: null,
+      })
+      await vi.waitFor(() => {
+        expect(store.getSnapshot().used).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-pro' })
+      })
+      // The Host default still names the intent; only `used` came from the request.
+      expect(store.getSnapshot().current).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
+      b.setProjected(sid('main'), {
+        lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+        next: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+      })
+      await vi.waitFor(() => {
+        expect(store.getSnapshot().current).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-pro' })
+      })
+      // The intent may move ahead of the latest request; `used` waits for the
+      // request header instead of following it.
+      expect(store.getSnapshot().used).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
+      expect(b.calls).toEqual({ models: 1, select: 0, childSelect: 0 })
+    } finally {
+      await b.ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps each addressed subagent seat on its own directory', async () => {
+    const b = await bench()
+    try {
+      b.mint('a')
+      b.mint('b')
+      b.address(sid('a'), 'one-shot')
+      b.address(sid('b'), 'one-shot')
+      const first = b.seat().inject!(sid('a'))
+      const second = b.seat().inject!(sid('b'))
+      expect(first.available).toBe(false)
+      expect(first.directory).not.toBe(second.directory)
+      b.setProjected(sid('a'), { lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-pro' }, next: null })
+      b.setProjected(sid('b'), { lastUsed: { provider: 'deepseek-official', model: 'deepseek-v4-flash' }, next: null })
+      await vi.waitFor(() => {
+        expect(first.directory.getSnapshot().used).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-pro' })
+        expect(second.directory.getSnapshot().used).toEqual({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })
+      })
+      // Neither read nor write reaches the Host.
+      expect(b.calls).toEqual({ models: 1, select: 0, childSelect: 0 })
+    } finally {
+      await b.ctx.fiber.dispose()
+    }
+  })
 })
