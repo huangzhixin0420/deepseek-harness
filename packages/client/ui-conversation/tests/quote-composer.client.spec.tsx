@@ -238,7 +238,7 @@ describe('QuoteNode composer lifecycle', () => {
     )
   })
 
-  it('keeps the complete rich document in the editor when a send fails', async () => {
+  it('clears the rich document at send time and restores it when the send fails', async () => {
     let settle!: (outcome: { kind: 'error'; text: string }) => void
     const { shell, sink } = bench()
     sink.mockImplementationOnce(() => new Promise((resolve) => { settle = resolve }))
@@ -248,7 +248,7 @@ describe('QuoteNode composer lifecycle', () => {
 
     shell.submit('queue')
     expect(shell.snapshot.phase).toBe('sending')
-    expect(shell.draftSnapshot).toEqual(submitted)
+    expect(shell.draftSnapshot).toEqual({ text: '', references: [] })
     settle({ kind: 'error', text: 'retry' })
 
     await vi.waitFor(() => { expect(shell.snapshot.phase).toBe('plain') })
@@ -257,7 +257,7 @@ describe('QuoteNode composer lifecycle', () => {
     expect(shell.notices.getSnapshot()).toMatchObject({ level: 'error', text: 'retry' })
   })
 
-  it('mirrors the cleared draft through the Session lifetime once the Host accepts it', async () => {
+  it('keeps the committed draft persisted until acceptance, then mirrors the clear', async () => {
     let settle!: (outcome: { kind: 'success' }) => void
     const { shell, sink } = bench()
     sink.mockImplementationOnce(() => new Promise((resolve) => { settle = resolve }))
@@ -265,9 +265,13 @@ describe('QuoteNode composer lifecycle', () => {
     shell.bindDraftPersistence((document) => { mirrored.push(document) })
     shell.insertQuote(quote)
     const submitted = shell.draftSnapshot
+    expect(mirrored.at(-1)).toEqual(submitted)
     shell.submit('queue')
+    // Visible editor cleared, persisted draft retained for an unaccepted reload.
+    expect(shell.draftSnapshot).toEqual({ text: '', references: [] })
     expect(mirrored.at(-1)).toEqual(submitted)
     settle({ kind: 'success' })
-    await vi.waitFor(() => { expect(mirrored.at(-1)).toEqual({ text: '', references: [] }) })
+    await vi.waitFor(() => { expect(shell.snapshot.phase).toBe('plain') })
+    expect(mirrored.at(-1)).toEqual({ text: '', references: [] })
   })
 })

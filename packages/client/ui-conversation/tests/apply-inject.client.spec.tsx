@@ -540,9 +540,10 @@ describe('Conversation inject API', () => {
 
     actions.setDraft('hello')
     actions.submit()
-    // The draft stays, read-only, until the Host accepts the prompt that
-    // follows the paint-yield inside the send pipeline.
-    expect(state.getSnapshot()).toMatchObject({ phase: 'sending', draft: 'hello' })
+    // The committed draft clears at once and the published echo owns it, so the
+    // composer is ready again while the Host admission follows the paint-yield
+    // inside the send pipeline.
+    expect(state.getSnapshot()).toMatchObject({ phase: 'plain', draft: '' })
     await vi.waitFor(() => {
       expect(b.sessionFake.prompt).toHaveBeenCalledWith(
         [{ type: 'text', text: 'hello' }], 'queue', expect.any(AbortSignal), expect.any(String),
@@ -741,7 +742,10 @@ describe('Conversation inject API', () => {
     await b.runtime.dispose()
   })
 
-  it('leaves a draft whose message is still being sent with its Session', async () => {
+  it('keeps an in-flight message with its Session instead of carrying its cleared draft', async () => {
+    // The composer is free again once the echo owns the message, so what a
+    // Workspace selection would carry is the empty composer, never the sent
+    // text: the in-flight message belongs to the admitting Session's echo.
     const b = await bench()
     const pending = Promise.withResolvers<Awaited<ReturnType<ISession['prompt']>>>()
     b.sessionFake.prompt.mockReturnValueOnce(pending.promise)
@@ -749,14 +753,17 @@ describe('Conversation inject API', () => {
     actions.setDraft('in flight')
     actions.submit()
     await vi.waitFor(() => { expect(b.sessionFake.prompt).toHaveBeenCalledOnce() })
-    expect(state.getSnapshot().phase).toBe('sending')
+    expect(state.getSnapshot().phase).toBe('plain')
+    expect(state.getSnapshot().draft).toBe('')
     const other = 'sending-target' as SessionId
     await b.runtime.sessions.add({ id: other, session: {} })
     b.connectWorkspace.mockResolvedValueOnce(other)
     await b.selectWorkspace(ROOT, 'workspace-sending' as WorkspaceId)
     expect(b.opened).toHaveBeenCalledWith(other)
+    // The committed message belongs to the admitting Session's echo; nothing
+    // lands on the target while that admission is in flight.
     expect(b.inputApi(other).state.getSnapshot().draft).toBe('')
-    expect(state.getSnapshot().draft).toBe('in flight')
+    expect(state.getSnapshot().draft).toBe('')
     pending.resolve({ ok: true, value: { accepted: true } })
     await vi.waitFor(() => { expect(state.getSnapshot()).toMatchObject({ phase: 'plain', draft: '' }) })
     await b.runtime.dispose()
