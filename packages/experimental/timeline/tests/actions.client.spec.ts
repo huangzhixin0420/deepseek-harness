@@ -55,6 +55,7 @@ function fixture(running = false) {
     consumeOlder: vi.fn(),
     loadThrough: vi.fn(),
     command: vi.fn(),
+    activate: vi.fn(),
   }
   const binding = { session }
   const reference = { sessionId: id, binding, ready: Promise.resolve(binding) } as SessionReference

@@ -148,6 +148,7 @@ const VIEWER_SESSION_READ_ROLE: RemoteAccessRole<'session'> = {
     'goals/resume',
     'job/list',
     'job/follow',
+    'session/activate',
     'session/attachment',
     'session/control',
     'session/events',
