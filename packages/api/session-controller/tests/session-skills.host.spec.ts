@@ -92,7 +92,9 @@ describe('SessionSkillCatalog', () => {
         modelInvocable: true,
       }],
     })
-    expect(observeSession).toHaveBeenCalledWith(sessionId)
+    expect(observeSession).toHaveBeenCalledWith(sessionId, {
+      window: { requiredKeys: ['workingDirectory', 'agentPreset'] },
+    })
     expect(dispose).toHaveBeenCalledOnce()
     expect(resume).not.toHaveBeenCalled()
     expect(ensureDirectory).not.toHaveBeenCalled()
