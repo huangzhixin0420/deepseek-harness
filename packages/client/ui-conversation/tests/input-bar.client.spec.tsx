@@ -137,6 +137,7 @@ function bench(over?: BenchOptions) {
     attachmentIds: readonly DraftAttachmentId[],
     mode: 'queue' | 'steer',
     signal: AbortSignal,
+    handoff: () => void,
   ) => Promise<SubmitOutcome>>(() => Promise.resolve({ kind: 'success' }))
   const lex = over?.lexicon
   const session = createSnapshotStore<SessionSnapshot>(snapshotOf({
@@ -435,6 +436,11 @@ describe('composer focus handoff', () => {
     ['mobile acceptance', { kind: 'success' }, true],
     ['mobile failure', { kind: 'error', text: 'send failed' }, true],
   ])('returns focus within the composer after %s', async (_label, outcome, mobile) => {
+    // This fix only moves the keyboard for a page that classifies itself as
+    // mobile: the bar reads the page hook, while the editor's submission
+    // binding classifies the device itself, so both must agree here.
+    const device = vi.spyOn(uiPrimitives, 'isMobileDevice').mockReturnValue(mobile)
+    onTestFinished(() => { device.mockRestore() })
     const { view, shell, textarea, sink } = bench({ mobile })
     writeDraft(shell, 'draft text')
     act(() => { shell.focus() })
@@ -442,9 +448,16 @@ describe('composer focus handoff', () => {
     sink.mockImplementationOnce(() => new Promise<SubmitOutcome>((resolve) => { settle = resolve }))
     fireEvent.keyDown(textarea, { key: 'Enter' })
     expect(textarea.getAttribute('contenteditable')).toBe('false')
-    // A browser moves the keyboard to the body once the focused box stops being editable; jsdom does not.
-    act(() => { textarea.blur() })
-    expect(document.activeElement).toBe(document.body)
+    const card = view.container.querySelector('[data-composer-card]')
+    if (mobile) {
+      // Committing the draft dismisses the mobile keyboard into the card at
+      // once, instead of waiting for the message's echo or the Host's answer.
+      expect(document.activeElement).toBe(card)
+    } else {
+      // A browser moves the keyboard to the body once the focused box stops being editable; jsdom does not.
+      act(() => { textarea.blur() })
+      expect(document.activeElement).toBe(document.body)
+    }
 
     await act(async () => { settle(outcome) })
 
@@ -817,8 +830,10 @@ describe('image draft rail', () => {
     sink.mockImplementationOnce(() => new Promise<SubmitOutcome>((resolve) => { settle = resolve }))
     fireEvent.keyDown(textarea, { key: 'Enter' })
     expect(sink).toHaveBeenCalledWith('', ['draft-1'], 'queue', expect.any(AbortSignal), expect.any(Function))
-    // The rail keeps the sent image, and Send shows progress, until the Host accepts the message.
-    expect(attachmentOwner(result.slotCalls).attachments).toEqual([attachments[0]])
+    // The committed draft left the rail with the message, so only the echo
+    // carries the image; Send shows progress until that echo is published (this
+    // sink publishes none, so the state holds until it settles).
+    expect(attachmentOwner(result.slotCalls).attachments).toEqual([])
     const sending = view.getByRole('button', { name: '正在发送消息' }) as HTMLButtonElement
     expect(sending.disabled).toBe(true)
     expect(sending.getAttribute('aria-busy')).toBe('true')
@@ -828,7 +843,31 @@ describe('image draft rail', () => {
     expect(view.getByRole('button', { name: '发送消息' }).getAttribute('aria-busy')).toBe('false')
   })
 
-  it('keeps an image-only draft in the rail when its admission fails', async () => {
+  it('leaves the sending spinner as soon as the echo takes the draft, before the Host answers', async () => {
+    const { view, textarea, sink } = bench({ draft: '早到上屏' })
+    let settle!: (outcome: SubmitOutcome) => void
+    let handoff!: () => void
+    sink.mockImplementationOnce((_text, _ids, _mode, _signal, onHandoff) => {
+      handoff = onHandoff
+      return new Promise<SubmitOutcome>((resolve) => { settle = resolve })
+    })
+    fireEvent.keyDown(textarea, { key: 'Enter' })
+    // The send gesture owns the composer until the Session publishes the echo.
+    expect(textarea.getAttribute('contenteditable')).toBe('false')
+    expect(view.getByRole('button', { name: '正在发送消息' }).getAttribute('data-sending')).toBe('')
+
+    act(() => { handoff() })
+
+    // The published echo owns the message, so the button must not keep sending
+    // while the Host withholds its acceptance.
+    expect(view.queryByRole('button', { name: '正在发送消息' })).toBeNull()
+    expect(view.getByRole('button', { name: '发送消息' }).hasAttribute('data-sending')).toBe(false)
+    expect(textarea.getAttribute('contenteditable')).toBe('true')
+    await act(async () => { settle({ kind: 'success' }) })
+    expect(view.queryByRole('button', { name: '正在发送消息' })).toBeNull()
+  })
+
+  it('returns an image-only draft to the rail when its admission fails', async () => {
     const file = new File([Uint8Array.of(1)], 'pixel.png', { type: 'image/png' })
     const attachments = [
       { kind: 'image' as const, id: 'draft-1' as DraftAttachmentId, file, previewUrl: 'blob:draft-1' },
@@ -838,7 +877,7 @@ describe('image draft rail', () => {
     let fail!: (outcome: SubmitOutcome) => void
     sink.mockImplementationOnce(() => new Promise<SubmitOutcome>((resolve) => { fail = resolve }))
     fireEvent.keyDown(textarea, { key: 'Enter' })
-    expect(attachmentOwner(result.slotCalls).attachments).toEqual([attachments[0]])
+    expect(attachmentOwner(result.slotCalls).attachments).toEqual([])
     await act(async () => { fail({ kind: 'error', text: '图片发送失败' }) })
     await vi.waitFor(() => {
       expect(attachmentOwner(result.slotCalls).attachments).toEqual([attachments[0]])
@@ -1243,7 +1282,7 @@ describe('running and lock semantics', () => {
     expect(stop).toHaveBeenCalledTimes(1)
   })
 
-  it('running keeps Stop beside the sending control until the Host accepts the message', async () => {
+  it('running keeps Stop beside the sending control while the send gesture holds the composer', async () => {
     const { view, textarea, stop, sink } = bench({ running: true, draft: '排队消息' })
     let settle!: (outcome: SubmitOutcome) => void
     sink.mockImplementationOnce(() => new Promise<SubmitOutcome>((resolve) => { settle = resolve }))

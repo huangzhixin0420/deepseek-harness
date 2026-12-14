@@ -12,6 +12,7 @@ import { makeTranslate, RemoteError, SlotTestRuntime } from '@deepseek-ai/dsh-cl
 import type {
   BeginSubmissionInput, PendingSubmissionRetirement,
 } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { RemoteResult } from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { ComposerBlockRegistry } from '../src/client/input/blocks.ts'
 import { InputHub } from '../src/client/input/hub.ts'
@@ -50,7 +51,7 @@ async function bench(maxConcurrentFileUploads: number | 'absent' = 2) {
   }
   const prompt = vi.fn((
     _content?: unknown, _mode?: unknown, _signal?: AbortSignal, _rpcId?: string,
-  ) => Promise.resolve({ ok: true as const, value: { accepted: true as const } }))
+  ): Promise<RemoteResult<{ accepted: true }>> => Promise.resolve({ ok: true as const, value: { accepted: true as const } }))
   const updateQueue = vi.fn(() => Promise.resolve({ ok: true as const, value: { accepted: true as const } }))
   const cancel = vi.fn(() => Promise.resolve({ ok: true as const, value: { accepted: true as const } }))
   const loadOlder = vi.fn(() => Promise.resolve())
@@ -175,7 +176,9 @@ describe('ConversationController', () => {
       if (attachment === undefined) throw new Error('draft attachment missing')
       b.shell.addAttachments([attachment.id])
       b.shell.submit()
-      expect(b.shell.snapshot).toMatchObject({ phase: 'sending', attachmentIds: [attachment.id] })
+      // The committed attachment left the rail with the draft; teardown must
+      // still release the preview the in-flight message owns.
+      expect(b.shell.snapshot).toMatchObject({ phase: 'plain', attachmentIds: [] })
       await b.runtime.sessions.disposeScopes()
       expect(b.root.resolveDraftAttachments([attachment.id])).toEqual([])
       expect(revoked).toHaveBeenCalledWith('blob:detached')
@@ -756,23 +759,73 @@ describe('sendSession submission echo', () => {
     await b.runtime.dispose()
   })
 
-  it('reports success once the Session accepts the prompt, ahead of a receipt that later fails', async () => {
+  it('hands the composer off once the echo is published, ahead of a receipt that later fails', async () => {
     const b = await echoBench()
     try {
       const session = b.runtime.sessions.binding('s1')!.session
       const receipt = Promise.withResolvers<{ ok: true; value: { accepted: true } }>()
       b.prompt.mockImplementationOnce(() => receipt.promise)
-      const accept = vi.fn()
-      const sending = b.root.sendSession(session, '收件箱先到', [], 'queue', undefined, accept)
+      const handoff = vi.fn()
+      const sending = b.root.sendSession(session, '收件箱先到', [], 'queue', undefined, handoff)
       const echo = await b.begun
+      // The echo owns the draft from publication: the composer is free before
+      // the prompt is even called, let alone accepted.
+      expect(handoff).toHaveBeenCalledOnce()
+      expect(b.prompt).not.toHaveBeenCalled()
       await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
       echo.onAccept?.()
-      // The composer settles inside the Session's acceptance, before the echo renders.
-      expect(accept).toHaveBeenCalledOnce()
       await expect(sending).resolves.toEqual({ kind: 'success' })
       // The Host already holds the message, so a receipt lost afterwards changes nothing.
       receipt.reject(new Error('connection closed after the Host accepted the prompt'))
       await new Promise(resolve => setTimeout(resolve, 0))
+      expect(handoff).toHaveBeenCalledOnce()
+    } finally {
+      b.restore()
+    }
+    await b.runtime.dispose()
+  })
+
+  it('stops the composer while the echo is on screen and the Host withholds the receipt', async () => {
+    const b = await echoBench()
+    const receipt = Promise.withResolvers<RemoteResult<{ accepted: true }>>()
+    b.prompt.mockImplementationOnce(() => receipt.promise)
+    try {
+      b.shell.setDraft('回执迟到')
+      b.shell.submit()
+      await b.begun
+      await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
+      // The regression: the echo is in the conversation, so the send button must
+      // not spin while the prompt receipt is still open.
+      expect(b.shell.snapshot).toMatchObject({ phase: 'plain', draft: '' })
+      receipt.reject(new Error('connection closed before the Host answered'))
+      // A late failure still returns the exact draft to the composer.
+      await vi.waitFor(() => { expect(b.shell.snapshot.draft).toBe('回执迟到') })
+      expect(b.abandon).toHaveBeenCalledOnce()
+    } finally {
+      b.restore()
+    }
+    await b.runtime.dispose()
+  })
+
+  it('accepts a second message while the first one still waits for its receipt', async () => {
+    const b = await echoBench()
+    const first = Promise.withResolvers<RemoteResult<{ accepted: true }>>()
+    b.prompt.mockImplementationOnce(() => first.promise)
+    try {
+      b.shell.setDraft('第一条')
+      b.shell.submit()
+      await b.begun
+      await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
+      expect(b.shell.snapshot.phase).toBe('plain')
+      b.shell.setDraft('第二条')
+      b.shell.submit()
+      await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledTimes(2) })
+      expect(b.prompt.mock.calls[1]?.[0]).toEqual([{ type: 'text', text: '第二条' }])
+      // The withheld receipt of the first message fails after the second one is
+      // already in the Session: only the failed message returns.
+      first.reject(new Error('lost'))
+      await vi.waitFor(() => { expect(b.shell.snapshot.draft).toBe('第一条') })
+      expect(b.shell.snapshot.phase).toBe('plain')
     } finally {
       b.restore()
     }
@@ -894,6 +947,59 @@ describe('sendSession submission echo', () => {
       b.retire.onRetire?.({ reason: 'failed' })
       expect(b.root.resolveDraftAttachments(attachments.map(attachment => attachment.id))).toHaveLength(2)
       expect(b.revoked).not.toHaveBeenCalled()
+    } finally {
+      b.restore()
+    }
+    await b.runtime.dispose()
+  })
+
+  it('abandons the echo and rejects when the prompt throws before acceptance', async () => {
+    const b = await echoBench()
+    try {
+      const session = b.runtime.sessions.binding('s1')!.session
+      b.prompt.mockRejectedValueOnce(new Error('offline'))
+      await expect(b.root.sendSession(session, '断线', [], 'queue')).rejects.toThrow('offline')
+      expect(b.abandon).toHaveBeenCalledOnce()
+    } finally {
+      b.restore()
+    }
+    await b.runtime.dispose()
+  })
+
+  it('settles success and keeps the echo when a throw follows acceptance', async () => {
+    const b = await echoBench()
+    try {
+      const session = b.runtime.sessions.binding('s1')!.session
+      const receipt = Promise.withResolvers<{ ok: true; value: { accepted: true } }>()
+      b.prompt.mockImplementationOnce(() => receipt.promise)
+      const sending = b.root.sendSession(session, '已受理', [], 'queue')
+      const echo = await b.begun
+      await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
+      echo.onAccept?.()
+      await expect(sending).resolves.toEqual({ kind: 'success' })
+      receipt.reject(new Error('connection closed after acceptance'))
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(b.abandon).not.toHaveBeenCalled()
+    } finally {
+      b.restore()
+    }
+    await b.runtime.dispose()
+  })
+
+  it('treats a rejected receipt after acceptance as success', async () => {
+    const b = await echoBench()
+    try {
+      const session = b.runtime.sessions.binding('s1')!.session
+      const receipt = Promise.withResolvers<RemoteResult<{ accepted: true }>>()
+      b.prompt.mockImplementationOnce(() => receipt.promise)
+      const sending = b.root.sendSession(session, '已受理', [], 'queue')
+      const echo = await b.begun
+      await vi.waitFor(() => { expect(b.prompt).toHaveBeenCalledOnce() })
+      echo.onAccept?.()
+      await expect(sending).resolves.toEqual({ kind: 'success' })
+      receipt.resolve({ ok: false, error: new RemoteError('session/agent-busy', 'late', { reason: 'busy' }) })
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(b.abandon).not.toHaveBeenCalled()
     } finally {
       b.restore()
     }

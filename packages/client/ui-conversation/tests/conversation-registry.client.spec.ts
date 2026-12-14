@@ -66,6 +66,7 @@ function fakeSession(): SessionFace {
     consumeOlder: () => { throw new Error('unused fake Session operation') },
     loadThrough: () => Promise.reject(new Error('unused fake Session operation')),
     command: () => Promise.reject(new Error('unused fake Session operation')),
+    activate: () => {},
   }
 }
 
