@@ -44,6 +44,8 @@ import SessionController from '../src/index.ts'
 import type {
   SessionAttachmentRequest,
   SessionAttachmentValue,
+  SessionActivateRequest,
+  SessionActivateValue,
   SessionCancelRequest,
   SessionCancelValue,
   SessionControlFrame,
@@ -85,6 +87,9 @@ export interface TestSessionRemote {
   cancel(request: SessionCancelRequest): Promise<RemoteResult<SessionCancelValue>>
   page(request: SessionPageRequest, signal?: AbortSignal): Promise<RemoteResult<SessionEventsPage>>
   projections(request: SessionProjectionsRequest, signal?: AbortSignal): Promise<RemoteResult<SessionProjectionsValue>>
+  activate(
+    request: SessionActivateRequest, signal?: AbortSignal,
+  ): Promise<RemoteResult<SessionActivateValue>>
   follow(request: SessionFollowRequest, signal?: AbortSignal): AsyncIterable<SessionFollowFrame>
   observeProjections(request: SessionProjectionsRequest, signal?: AbortSignal): AsyncIterable<SessionProjectionFrame>
   control(signal?: AbortSignal): AsyncIterable<SessionControlFrame>
@@ -467,6 +472,10 @@ export async function createSessionTestRemote(
     ),
     projections: (request, signal = new AbortController().signal) => remoteResult(
       () => direct.projections(request, signal),
+      signal,
+    ),
+    activate: (request, signal = new AbortController().signal) => remoteResult(
+      () => direct.activate(request, signal),
       signal,
     ),
     follow: (request, signal = new AbortController().signal) => direct.follow(request, signal),

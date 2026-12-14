@@ -26,6 +26,8 @@ import { SessionSkillCatalog } from './skill-catalog.ts'
 import { SessionMediaReferences } from './media-references.ts'
 import { ArchivedSessionGate } from './archived-session-gate.ts'
 import type {
+  SessionActivateRequest,
+  SessionActivateValue,
   SessionAttachmentRequest,
   SessionAttachmentValue,
   SessionCancelRequest,
@@ -423,6 +425,27 @@ export class SessionController extends TypertRemoteService {
   @Remote({ mode: 'stream' })
   follow(request: SessionFollowRequest, signal: AbortSignal): AsyncIterable<SessionFollowFrame> {
     return this.webController.follow(request, signal)
+  }
+
+  /**
+   * Start background activation of one cold Session after its opening snapshot.
+   *
+   * An ordinary Session that is live or already preparing needs no second cut:
+   * the receipt only reports admission, so this entry point answers it directly
+   * instead of reading an observation the opening or an earlier call already
+   * handed to preparation. The caller's cancellation still wins over that
+   * receipt.
+   * @param request - durable address of the Session to activate.
+   * @param signal - cancellation for the opening observation read.
+   * @returns the admission receipt, returned without waiting for Agent preparation.
+   */
+  @Remote('activate')
+  async activate(request: SessionActivateRequest, signal: AbortSignal): Promise<SessionActivateValue> {
+    signal.throwIfAborted()
+    if (request.address.kind === 'session' && this.agents.isAgentLiveOrPreparing(request.address.sessionId)) {
+      return { accepted: true }
+    }
+    return this.webController.activate(request, signal)
   }
 
   /**

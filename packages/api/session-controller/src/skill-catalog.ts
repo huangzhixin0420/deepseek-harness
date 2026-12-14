@@ -38,7 +38,13 @@ export class SessionSkillCatalog extends TypertRemoteService {
     let cwd: string
     let agentPreset: string | undefined
     try {
-      using observation = await this.ctx.sessionQuery.observeSession(sessionId)
+      // The catalog needs two recorded values and the header, not the event
+      // list: a tail window serves them exactly when a projection checkpoint
+      // exists, and a window that cannot prove either key falls back to the
+      // complete read instead of treating the missing value as absent state.
+      using observation = await this.ctx.sessionQuery.observeSession(sessionId, {
+        window: { requiredKeys: ['workingDirectory', 'agentPreset'] },
+      })
       if (observation.projections === undefined) {
         throw new Error('skill catalog requires a projected Session observation')
       }
