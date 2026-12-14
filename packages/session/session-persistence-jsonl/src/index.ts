@@ -15,7 +15,7 @@ import {
 } from '@deepseek-ai/dsh-session-format-catalog'
 import { readdirSync, type Dirent } from 'node:fs'
 import { open, mkdir, readdir, realpath, link, rm, stat, truncate } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { scheduler } from 'node:timers/promises'
 import { createHash, randomBytes } from 'node:crypto'
@@ -27,6 +27,7 @@ import {
   assertStoredId, materializeCreateHeader, sessionFormatVersionRefusal, validateStoredEvents,
   type SessionAccess, type SessionHandle,
   type SessionHandleReadResult,
+  type SessionHandleTailReadResult,
   type SessionLocation, type SessionPersistenceCreateOptions,
   type SessionPersistenceListOptions, type SessionPersistenceOpenOptions,
   type SessionPersistenceSnapshot, type SessionPersistenceStatOptions,
@@ -42,6 +43,11 @@ import {
   parseGenerationLogFilename, projectDir, scanLog, sessionDir, SessionLogScanner, toHeaderLine,
   type JsonlCompression,
 } from './format.ts'
+import {
+  decodePlainTailWindow,
+  decodeZstdTailWindow,
+  TAIL_WINDOW_INITIAL_BYTES,
+} from './tail-window.ts'
 import {
   compressZstdFrame, createZstdFrameDecoder, decompressZstdFrame, decompressZstdPrefix, scanZstdFrames,
 } from './zstd.ts'
@@ -190,6 +196,25 @@ function freezeStoredEvents(events: SessionEvent[]): FrozenStoredEvents {
   for (const event of events) freezeStoredEvent(event)
   Object.freeze(events)
   return { eventState: 'shared-frozen', events }
+}
+
+/**
+ * Slice the trailing window out of an already-decoded stored log. The window
+ * keeps the producer's aliasing state, like `read`; the coordinates come from
+ * the full log length, never from the window alone.
+ * @param source - the fully decoded stored log.
+ * @param maxEvents - maximum window length.
+ * @returns the trailing window plus its true logical coordinates.
+ */
+function tailWindowFromStored(source: SessionHandleReadResult, maxEvents: number): SessionHandleTailReadResult {
+  const logLength = source.events.length
+  const events = source.events.slice(Math.max(0, logLength - maxEvents))
+  return {
+    eventState: source.eventState,
+    events,
+    logLength: SessionLogOffset(logLength),
+    baseSeq: SessionLogOffset(logLength - events.length),
+  }
 }
 
 /** One authoritative immutable generation selected from a Session directory. */
@@ -509,29 +534,8 @@ export class JsonlSessionPersistence extends SessionPersistence {
       if (pending !== undefined) {
         return this.tracker.adopt(new JsonlSessionHandle(this, id, pending.header, 'read', { cursor: 0, materialized: false, inheritedEventCount: pending.inheritedEventCount }))
       }
-      let stored: StoredLog
-      try {
-        stored = await this.requireStoredLog(id, options?.signal)
-      } catch (error: unknown) {
-        if (!(error instanceof JsonlGenerationSourceChangedError)) throw error
-        stored = await this.requireStoredLog(id, options?.signal)
-      }
-      let state: StorageHandleState
-      if (stored.status === 'prepared') {
-        state = {
-          cursor: 0,
-          materialized: true,
-          inheritedEventCount: stored.inheritedEventCount,
-          primed: stored,
-        }
-      } else {
-        state = {
-          cursor: 0,
-          materialized: true,
-          inheritedEventCount: stored.inheritedEventCount,
-        }
-      }
-      return this.tracker.adopt(new JsonlSessionHandle(this, id, stored.meta, 'read', state))
+      if (options?.deferEvents === true) return this.openReadDeferred(id, options.signal)
+      return this.openReadPrepared(id, options?.signal)
     }
     // A pending entry always belongs to an ACTIVE creator handle (close erases
     // it), so the claim below rejects that case as already owned.
@@ -577,6 +581,79 @@ export class JsonlSessionPersistence extends SessionPersistence {
       }
       throw failure
     }
+  }
+
+  /**
+   * Open a read handle without decoding the stored log's events.
+   *
+   * An unseeded current generation needs no decoded body: its header line alone
+   * fixes identity, creation time, and the always-zero fork cut, so the
+   * artifact's events stay unread until a read or window read asks for them.
+   * Every path that does need decoding state — a historical generation, a
+   * seeded session's exact fork cut, an unreadable header — keeps the full
+   * path and its error timing.
+   * @param id - the stored session to open.
+   * @param signal - optional cancellation.
+   * @returns the open read handle.
+   */
+  private async openReadDeferred(id: SessionId, signal?: AbortSignal): Promise<SessionHandle> {
+    const selected = await this.findLog(id, signal)
+    if (selected === undefined) throw new SessionPersistenceNotFoundError(id)
+    if (selected.sourceVersion === SESSION_FORMAT_VERSION) {
+      let metadata: GenerationHeader | undefined
+      try {
+        metadata = await this.readGenerationHeader(selected, id, signal)
+      } catch (error: unknown) {
+        signal?.throwIfAborted()
+        /* v8 ignore next -- the full path rethrows the same refusal below */
+        void error
+        metadata = undefined
+      }
+      if (metadata !== undefined && !metadata.header.isSeeded) {
+        return this.tracker.adopt(new JsonlSessionHandle(
+          this,
+          id,
+          metadata.header,
+          'read',
+          { cursor: 0, materialized: true, inheritedEventCount: SessionLogOffset(0) },
+        ))
+      }
+    }
+    return this.openReadPrepared(id, signal)
+  }
+
+  /**
+   * Open a read handle through the full decoding path: historical-generation
+   * preparation, a seeded session's fork cut, or a header the lightweight open
+   * could not classify. Errors and migration timing match the full read path.
+   * @param id - the stored session to open.
+   * @param signal - optional cancellation.
+   * @returns the open read handle.
+   */
+  private async openReadPrepared(id: SessionId, signal?: AbortSignal): Promise<SessionHandle> {
+    let stored: StoredLog
+    try {
+      stored = await this.requireStoredLog(id, signal)
+    } catch (error: unknown) {
+      if (!(error instanceof JsonlGenerationSourceChangedError)) throw error
+      stored = await this.requireStoredLog(id, signal)
+    }
+    let state: StorageHandleState
+    if (stored.status === 'prepared') {
+      state = {
+        cursor: 0,
+        materialized: true,
+        inheritedEventCount: stored.inheritedEventCount,
+        primed: stored,
+      }
+    } else {
+      state = {
+        cursor: 0,
+        materialized: true,
+        inheritedEventCount: stored.inheritedEventCount,
+      }
+    }
+    return this.tracker.adopt(new JsonlSessionHandle(this, id, stored.meta, 'read', state))
   }
 
   /**
@@ -719,13 +796,8 @@ export class JsonlSessionPersistence extends SessionPersistence {
         { kind: 'jsonl', path: selected.sourcePath },
       )
     }
-    const probe = fileRevision(await stat(selected.sourcePath, { bigint: true }))
-    const memoized = this.coldLogMemo.get(id)
-    if (memoized?.status === 'current' && memoized.revision === probe) {
-      this.coldLogMemo.delete(id)
-      this.coldLogMemo.set(id, memoized)
-      return memoized
-    }
+    const memoized = await this.stillCurrent(selected.sourcePath, id)
+    if (memoized !== undefined) return memoized
     const current = await readStableJsonlFile(selected.sourcePath, signal)
     return this.decodeStoredLog(
       selected.sourcePath,
@@ -897,6 +969,22 @@ export class JsonlSessionPersistence extends SessionPersistence {
   }
 
   /**
+   * Refresh and return the memoized current log for one artifact while its
+   * revision still matches; the caller re-reads the artifact otherwise.
+   * @param path - the artifact file the memo entry must correspond to.
+   * @param id - the session identity the artifact belongs to.
+   * @returns the still-current memoized log, or `undefined` when the caller must re-read.
+   */
+  private async stillCurrent(path: string, id: SessionId): Promise<CurrentStoredLog | undefined> {
+    const revision = fileRevision(await stat(path, { bigint: true }))
+    const memoized = this.coldLogMemo.get(id)
+    if (memoized?.status !== 'current' || memoized.revision !== revision) return undefined
+    this.coldLogMemo.delete(id)
+    this.coldLogMemo.set(id, memoized)
+    return memoized
+  }
+
+  /**
    * Read, parse, and validate one stored log as the current logical prefix.
    * @param path - the artifact file to read.
    * @param expectedId - the session identity the artifact must carry.
@@ -905,15 +993,134 @@ export class JsonlSessionPersistence extends SessionPersistence {
    */
   async readStoredLog(path: string, expectedId: SessionId, signal?: AbortSignal): Promise<CurrentStoredLog> {
     signal?.throwIfAborted()
-    const probe = fileRevision(await stat(path, { bigint: true }))
-    const memoized = this.coldLogMemo.get(expectedId)
-    if (memoized?.status === 'current' && memoized.revision === probe) {
-      this.coldLogMemo.delete(expectedId)
-      this.coldLogMemo.set(expectedId, memoized)
-      return memoized
-    }
+    const memoized = await this.stillCurrent(path, expectedId)
+    if (memoized !== undefined) return memoized
     const { bytes, identity } = await readStableJsonlFile(path, signal)
     return this.decodeStoredLog(path, expectedId, bytes, fileRevision(identity), signal)
+  }
+
+  /**
+   * Read one stored log's trailing window, decoding only the artifact's tail
+   * when it is stable; see `SessionHandle.readTail`. A window that cannot be
+   * established from the tail falls back to the full decoding path, so the
+   * result contract never depends on which path answered.
+   * @param path - the artifact file to read.
+   * @param expectedId - the session identity the artifact must carry.
+   * @param maxEvents - maximum window length.
+   * @param signal - optional cancellation for the stat/read/decode work.
+   * @returns the trailing window plus its logical coordinates.
+   */
+  async readStoredLogTail(
+    path: string,
+    expectedId: SessionId,
+    maxEvents: number,
+    signal?: AbortSignal,
+  ): Promise<SessionHandleTailReadResult> {
+    signal?.throwIfAborted()
+    const memoized = await this.stillCurrent(path, expectedId)
+    if (memoized !== undefined) return tailWindowFromStored(memoized, maxEvents)
+    signal?.throwIfAborted()
+    const read = await this.readTailWindow(path, expectedId, maxEvents, signal)
+    if (read !== undefined) return read
+    return tailWindowFromStored(await this.readStoredLog(path, expectedId, signal), maxEvents)
+  }
+
+  /**
+   * Decode only an artifact's trailing frames/rows into a window, widening the
+   * trailing byte range until it covers the budget or the whole artifact.
+   * @param path - the artifact file to read.
+   * @param expectedId - the session identity the artifact must carry.
+   * @param maxEvents - maximum window length.
+   * @param signal - optional cancellation.
+   * @returns the window, or `undefined` when the caller must fall back to a full read.
+   */
+  private async readTailWindow(
+    path: string,
+    expectedId: SessionId,
+    maxEvents: number,
+    signal?: AbortSignal,
+  ): Promise<SessionHandleTailReadResult | undefined> {
+    // A zero-length window still owes the caller the exact log length, which no
+    // empty window carries; the full path answers it.
+    if (maxEvents === 0) return undefined
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      signal?.throwIfAborted()
+      const before = await stat(path, { bigint: true })
+      const size = Number(before.size)
+      // The tail decoder only understands the current physical row format, so
+      // the window path serves the current generation alone. A historical
+      // generation keeps its own migrated row shape and is served by the full
+      // path, which decodes it through the catalog's restore chain.
+      const sourceVersion = parseGenerationLogFilename(basename(path), this.compression)
+      if (sourceVersion !== SESSION_FORMAT_VERSION) return undefined
+      // The header is read with the same catalog and identity checks the full
+      // read applies, so the window never trusts a header the full path rejects.
+      const generation = await this.readGenerationHeader(
+        { sourcePath: path, sourceVersion: SESSION_FORMAT_VERSION, currentPath: path },
+        expectedId,
+        signal,
+      )
+      if (generation === undefined) {
+        throw new SessionPersistenceCorruptionError(
+          `session "${expectedId}": stored log is corrupt: empty or header-less session log (raw log: ${path})`,
+          {},
+        )
+      }
+      const meta = generation.header
+      signal?.throwIfAborted()
+      assertStoredId(expectedId, meta)
+      let windowBytes = Math.min(size, TAIL_WINDOW_INITIAL_BYTES)
+      for (;;) {
+        signal?.throwIfAborted()
+        const start = size - windowBytes
+        const buffer = await this.readArtifactRange(path, start, windowBytes, signal)
+        signal?.throwIfAborted()
+        const decoded = this.compression === 'zstd'
+          ? await decodeZstdTailWindow(buffer, maxEvents, signal)
+          : decodePlainTailWindow(buffer, start, maxEvents)
+        if (decoded !== undefined
+          && (decoded.wholeLog || decoded.events.length >= maxEvents || start === 0)) {
+          signal?.throwIfAborted()
+          const after = await stat(path, { bigint: true })
+          if (fileRevision(after) !== fileRevision(before)) break
+          const events = decoded.events
+          validateStoredEvents(meta, events, this.locate(meta))
+          const frozen = freezeStoredEvents(events)
+          return {
+            eventState: frozen.eventState,
+            events: frozen.events,
+            logLength: SessionLogOffset(decoded.baseSeq + frozen.events.length),
+            baseSeq: SessionLogOffset(decoded.baseSeq),
+          }
+        }
+        if (start === 0) return undefined
+        windowBytes = Math.min(size, windowBytes * 2)
+      }
+    }
+    return undefined
+  }
+
+  /** Read one byte range of an artifact, keeping a short read honest for the caller's stability check. */
+  private async readArtifactRange(
+    path: string,
+    start: number,
+    length: number,
+    signal?: AbortSignal,
+  ): Promise<Buffer> {
+    const handle = await open(path, 'r')
+    try {
+      const buffer = Buffer.allocUnsafe(length)
+      let filled = 0
+      while (filled < length) {
+        signal?.throwIfAborted()
+        const { bytesRead } = await handle.read(buffer, filled, length - filled, start + filled)
+        if (bytesRead === 0) break
+        filled += bytesRead
+      }
+      return filled === length ? buffer : buffer.subarray(0, filled)
+    } finally {
+      await handle.close()
+    }
   }
 
   /** Decode and memoize one already-stable current physical snapshot. */
