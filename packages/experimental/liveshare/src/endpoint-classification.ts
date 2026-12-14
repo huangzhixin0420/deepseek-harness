@@ -71,6 +71,7 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'userQuestions/answer': 'reader-session-read', // the page answers a pending question of a visible Session
   'userQuestions/attachWait': 'reader-session-read', // the page joins a pending question of a visible Session
   'session/attachment': 'reader-session-read', // the page reads an attachment of a visible Session
+  'session/activate': 'reader-session-read', // the page activates a visible Session it follows
   'session/follow': 'reader-session-read', // the page follows a visible Session
   'session/page': 'reader-session-read', // the page reads a visible Session page
   'session/projections': 'reader-session-read', // the page reads visible Session projections
