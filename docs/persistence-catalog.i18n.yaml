@@ -9,8 +9,8 @@
   en: 1387c4505dde2faf
   zh: 48570fa1c13d6910
 /session-persistence-event-catalog/persistence-type-fingerprints:
-  en: d422aab5a0acaa60
-  zh: 071f52e1c775ddf1
+  en: b6b9c9c871d4c6f8
+  zh: 8b17403af0501e1c
 /session-persistence-event-catalog/event-envelope:
   en: dca22aee6198fb9f
   zh: af68e3e4c44ee5c7
@@ -1080,11 +1080,11 @@
   en: b331a517bccdf85f
   zh: a75d4d646b80f52c
 /session-persistence-event-catalog/resolved-persistence-types/contextsnapshotsection~2:
-  en: 6e11a7855b002f20
-  zh: d752566bb2b75948
+  en: 1a94217915abcb91
+  zh: ce70e030aab1621e
 /session-persistence-event-catalog/resolved-persistence-types/continuablesubagentdescriptordata:
-  en: 46f9ec0329b9a4df
-  zh: 770a50af2485f16e
+  en: d32fd30e8748e8a0
+  zh: d7d40c783041366a
 /session-persistence-event-catalog/resolved-persistence-types/deepseeksearchllmrequest:
   en: d9ea558e30747ab1
   zh: 5477218bfc758370
@@ -1311,11 +1311,11 @@
   en: 02b0acc6e496d790
   zh: 4cb6c34f6b8307d9
 /session-persistence-event-catalog/resolved-persistence-types/subagentcatalogevent:
-  en: 9173dac8aeb112d6
-  zh: d1971306c0794045
+  en: 2418bc3c66504d78
+  zh: 49a64db57c48b73c
 /session-persistence-event-catalog/resolved-persistence-types/subagentdescriptordata:
-  en: 6031725a077f6d8e
-  zh: 779bfcbeb4812ecb
+  en: 85a28480a2430bc6
+  zh: 3cd718a5a6f4ac7c
 /session-persistence-event-catalog/resolved-persistence-types/subagentsettledmessagesource:
   en: 64ade99e088d0b96
   zh: 16c443a766d201a0
@@ -1374,11 +1374,11 @@
   en: ff16351c0b782fc8
   zh: 6abf1b92f8a2a3fb
 /session-persistence-event-catalog/resolved-persistence-types/toolremovalblock:
-  en: 75ba80d1b95a7ec7
-  zh: be516843b8d2b88a
+  en: 67cb17e480d2570c
+  zh: cd633ee63fc54245
 /session-persistence-event-catalog/resolved-persistence-types/toolrestriction:
-  en: 022fce4d64a735bd
-  zh: 5e97321c6a71d8c1
+  en: 9a6f2c17ca3c7b32
+  zh: bd0c3d719542d7dc
 /session-persistence-event-catalog/resolved-persistence-types/toolresultmessage:
   en: 302d4bf60e746587
   zh: 8e8cbef37e920e97
@@ -2298,11 +2298,11 @@
   en: 6ba6d118d44365e2
   zh: 846ea149908f0e04
 /session-persistence-event-catalog/resolved-persistence-types/type-subagent-catalog:
-  en: b5dfa07e0b8d9f6a
-  zh: e93efb23da447ade
+  en: 4abf8c3b10a9e68b
+  zh: 25799f4ee1420eec
 /session-persistence-event-catalog/resolved-persistence-types/type-subagent-descriptor:
-  en: 2adab4361a5b558d
-  zh: 7f2a8da669f9e117
+  en: 9e8c559d042de359
+  zh: 114eedaeb0dadab0
 /session-persistence-event-catalog/resolved-persistence-types/type-subagent-model-selection-policy:
   en: a855fb4ac71a9bb1
   zh: 19ea03f91f01d8cf
