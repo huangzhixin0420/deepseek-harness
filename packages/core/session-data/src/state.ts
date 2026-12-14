@@ -33,6 +33,13 @@ export const SESSION_STATE_VERSION_CONFLICT = 'SESSION_STATE_VERSION_CONFLICT'
  */
 export const SESSION_STATE_LOG_GAP = 'SESSION_STATE_LOG_GAP'
 
+/**
+ * `HarnessError` code of a window restore asked to refold a key from `init`
+ * while the supplied window does not reach the first event: only a full re-read
+ * from seq 0 can fold that key, since the window never saw its prefix.
+ */
+export const SESSION_STATE_WINDOW_UNRESTORABLE = 'SESSION_STATE_WINDOW_UNRESTORABLE'
+
 /** One key whose transition threw during an advance, reported once by the service. */
 export interface SessionStateFailure {
   readonly key: string
@@ -313,6 +320,40 @@ export class SessionStateRegistry {
   }
 
   /**
+   * The stored seq a {@link restoreFromWindow} tail read over `rows` must start
+   * at: one event BELOW the lowest usable watermark (a row is usable when its
+   * `ver` matches the live generation's `stateVersion`; an absent or mismatched
+   * row pulls the floor to `0` — that key must refold the full log). A key
+   * without a persisted form has no row of its own and imposes no read. The
+   * one-below anchor is load-bearing: the tail then proves how far the stored
+   * log still extends, so {@link restoreFromWindow} can detect a log that
+   * shrank below a row's watermark (crash-repair truncation) instead of
+   * serving the stale row as current — an empty tail read from the anchor
+   * yields an end below every watermark and the restore rejects for a full
+   * re-read.
+   * @param rows - stored rows for one data (possibly stale or empty).
+   * @returns the offset for the stored-log suffix read (`SessionHandle.readTail`
+   *   or a slice of `SessionHandle.read`), or `undefined` when no live generation
+   *   has a persisted form (released predecessors do not count; no read needed —
+   *   {@link restoreFromWindow} would serve no state regardless).
+   */
+  restoreFloor(rows: SessionStoredStateRows): SessionLogOffset | undefined {
+    let floor: number | undefined
+    for (const entry of this.entries.values()) {
+      if (entry.refs === 0) continue
+      const stateVersion = entry.def.stateVersion
+      // A generation without a persisted form is never written to a row, so no row can shorten its read.
+      if (stateVersion === undefined) continue
+      const row = rows[entry.def.key]
+      const need = row !== undefined && row.ver === stateVersion
+        ? Math.max(row.seq + 1, 0)
+        : 0
+      floor = floor === undefined ? need : Math.min(floor, need)
+    }
+    return floor === undefined ? undefined : SessionLogOffset(Math.max(floor - 1, 0))
+  }
+
+  /**
    * Install the rows {@link decodeCheckpoint} accepts as the starting cells of
    * `data`, then fold each seeded key to the log end to validate its row. A row
    * past the log end, or one whose key already has a cell past the row, is
@@ -340,6 +381,90 @@ export class SessionStateRegistry {
       // The stored row does not fold through this log: the key folds from `init` on its first read.
       if (seededCell.failure !== undefined) entry.cells.delete(view)
     }
+  }
+
+  /**
+   * Cold read of a stored log whose prefix the caller never decoded: fold every
+   * live generation with a persisted form over a stored-log window, seeding
+   * each from its row when usable — the one read recipe (cached state +
+   * forward tail replay) applied without a `Session` or a data object.
+   * Call with the stored events at or past `restoreFloor(rows)` and that same
+   * floor as `baseSeq`; the floor's one-below anchor makes the supplied end
+   * honest, so a shrunk log is detected here. A row is usable iff its `ver`
+   * matches the generation's `stateVersion`, it does not predate `baseSeq`
+   * (`seq >= baseSeq - 1`), it does not claim events past the supplied end
+   * (`seq <= endSeq`), and its state passes the generation's `stateSchema`; an
+   * unusable row is discarded and its key refolds from `init` — which is only
+   * sound over the full log, so a discarded row with `baseSeq > 0` throws
+   * (the caller re-reads from seq 0, e.g. after a crash-repair truncation
+   * shrank the log below a row's watermark). A generation without a persisted
+   * form is served nowhere: it has no row to seed it and no row to write back.
+   * @param rows - stored rows for one data (possibly stale or empty).
+   * @param events - the stored events with `seq >= baseSeq`, in seq order.
+   * @param baseSeq - the seq `events` starts at (its first event's seq when non-empty).
+   * @param header - immutable metadata for the Session being restored.
+   * @param inheritedEventCount - exact fork-inherited prefix length supplied to generation initialization.
+   * @returns the states cut at the supplied log end (`asOfSeq` is the last
+   *   supplied event's seq, `baseSeq - 1` for an empty window; `meta` covers
+   *   every restored key) plus the refreshed rows at that cut, ready for a
+   *   durable write-back.
+   * @throws `HarnessError` with code {@link SESSION_STATE_WINDOW_UNRESTORABLE} when a
+   *   non-empty `baseSeq` leaves a key without a usable row, and with code
+   *   {@link SESSION_STATE_LOG_GAP} when `events` is not contiguous from `baseSeq`.
+   */
+  restoreFromWindow(
+    rows: SessionStoredStateRows,
+    events: readonly SessionEvent[],
+    baseSeq: SessionLogOffset,
+    header: SessionHeader,
+    inheritedEventCount: SessionLogOffset,
+  ): { states: SessionStateSnapshot; rows: SessionStoredStateRows } {
+    const endSeq: SessionSeqCursor = events.at(-1)?.seq ?? cursorBefore(baseSeq)
+    const beforeBase = cursorBefore(baseSeq)
+    const states: Record<string, unknown> = {}
+    const meta: Record<string, SessionStateMeta> = {}
+    const refreshed: Record<string, { readonly ver: number; readonly seq: SessionSeqCursor; readonly val: unknown }> = {}
+    for (const entry of this.entries.values()) {
+      if (entry.refs === 0) continue
+      const def = entry.def
+      const stateVersion = def.stateVersion
+      const stateSchema = def.stateSchema
+      // A generation without a persisted form has neither a row to seed it nor a row to write back.
+      if (stateVersion === undefined || stateSchema === undefined) continue
+      const row = rows[def.key]
+      let usable = false
+      let seeded: unknown
+      if (row !== undefined && row.ver === stateVersion && row.seq >= beforeBase && row.seq <= endSeq) {
+        try {
+          seeded = stateSchema.parse(row.val)
+          usable = true
+        } catch {
+          // A row the generation's schema rejects is unusable; its key refolds from `init` like a missing row.
+          usable = false
+        }
+      }
+      if (!usable && baseSeq > 0) {
+        throw new HarnessError(
+          `session state ${JSON.stringify(def.key)} cannot restore from seq ${String(baseSeq)}: `
+          + 'its checkpoint row is missing, version-mismatched, schema-rejected, or beyond the supplied log end; re-read from seq 0',
+          SESSION_STATE_WINDOW_UNRESTORABLE,
+        )
+      }
+      let state: unknown = usable ? seeded : def.init(header, inheritedEventCount)
+      const from = usable && row !== undefined ? row.seq : beforeBase
+      for (let index = from - baseSeq + 1; index < events.length; index++) {
+        const event = events[index]
+        const expectedSeq = SessionSeq(baseSeq + index)
+        if (event === undefined || event.seq !== expectedSeq) {
+          throw new HarnessError(`session state ${JSON.stringify(def.key)} cannot restore across missing seq ${String(expectedSeq)}`, SESSION_STATE_LOG_GAP)
+        }
+        state = def.apply(state, event)
+      }
+      states[def.key] = state
+      meta[def.key] = { seq: endSeq, stateVersion, registered: true, error: false }
+      refreshed[def.key] = { ver: stateVersion, seq: endSeq, val: state }
+    }
+    return { states: { asOfSeq: endSeq, states, meta }, rows: refreshed }
   }
 
   /** The selected rows a live generation accepts, in row order; see {@link decodeCheckpoint}. */
