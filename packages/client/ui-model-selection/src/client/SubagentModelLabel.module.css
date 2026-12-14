@@ -1,0 +1,57 @@
+/* Addressed subagent composer seat: the route its latest model request used.
+   Passive beside the send control, so it yields width before interactive
+   controls shrink — but the model name is the point and survives every width. */
+
+.label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 240px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 22px;
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.icon {
+  flex: none;
+}
+
+.provider {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.separator {
+  flex: none;
+  color: var(--dsw-alias-label-quaternary);
+}
+
+.model {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--dsw-alias-label-secondary);
+}
+
+/* Phone-width composer rows keep the model: only the passive qualifiers drop,
+   and the name ellipsizes inside the remaining control-row width. */
+@container (max-width: 540px) {
+  .label {
+    max-width: 168px;
+  }
+
+  .icon,
+  .provider,
+  .separator {
+    display: none;
+  }
+
+  .model {
+    flex: 1 1 auto;
+  }
+}
