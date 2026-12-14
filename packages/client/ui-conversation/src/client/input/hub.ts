@@ -37,7 +37,7 @@ interface ConversationAttachmentFace {
     attachmentIds: readonly DraftAttachmentId[],
     mode: InputSubmitMode,
     signal?: AbortSignal,
-    accept?: () => void,
+    handoff?: () => void,
   ): Promise<SubmitOutcome>
   serializeDraftAttachments(attachmentIds: readonly DraftAttachmentId[]): Promise<DraftAttachmentSerializationResult>
   releaseDraftAttachment(id: DraftAttachmentId): void
@@ -168,7 +168,9 @@ export class InputHub implements SessionInputResolver {
       popup: () => this.popup(actx),
       inbox: session.projections.faceOf('inbox') as ObservableSnapshot<InboxState | undefined>,
       events: binding.eventSource,
-      defaultSink: (text, attachmentIds, mode, signal, accept) => this.sink(session, text, attachmentIds, mode, signal, accept),
+      defaultSink: (text, attachmentIds, mode, signal, handoff) => this.sink(
+        session, text, attachmentIds, mode, signal, handoff,
+      ),
       quoteRemoveLabel: () => this.t('quote.remove'),
       session: () => session.getSnapshot(),
       composerBlock: () => this.conversation().blocks.storeFor(session.sessionId).getSnapshot(),
@@ -347,6 +349,8 @@ export class InputHub implements SessionInputResolver {
    * is always a real host entity (materialized when its workspace was picked),
    * so there is exactly one path; a refused or failed prompt is an ordinary
    * prompt failure (banner via promptError, draft kept in the composer).
+   * `handoff` releases the composer once the submission echo owns the draft;
+   * the returned outcome still settles acceptance and its rollback.
    */
   private sink(
     session: SessionFace,
@@ -354,12 +358,12 @@ export class InputHub implements SessionInputResolver {
     attachmentIds: readonly DraftAttachmentId[],
     mode: InputSubmitMode,
     signal: AbortSignal,
-    accept: () => void,
+    handoff: () => void,
   ): Promise<SubmitOutcome> {
     if (text === '' && attachmentIds.length === 0) {
       return session.prompt([], mode, signal).then(result => result.ok ? { kind: 'success' } : { kind: 'error' })
     }
-    return this.conversation().sendSession(session, text, attachmentIds, mode, signal, accept)
+    return this.conversation().sendSession(session, text, attachmentIds, mode, signal, handoff)
   }
 
   /**
