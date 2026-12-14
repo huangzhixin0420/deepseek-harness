@@ -908,9 +908,10 @@ describe('subagent catalogs', () => {
           childSessionId: S2,
           mode: 'continuable',
         },
-        activate: true, assistantStream: true,
-        maxMessages: 500,
-        turnWindow: { minMessages: 50, minTurns: 2 },
+        assistantStream: true,
+        maxEvents: 500,
+        maxMessages: 50,
+        turnWindow: { minMessages: 20, minTurns: 2 },
       },
     ])
     expect(mock.log.requests('session/page')).toEqual([])
