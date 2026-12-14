@@ -19,6 +19,12 @@ export interface SessionHandleReadOptions {
   readonly signal?: AbortSignal
 }
 
+/** Options for {@link SessionHandle.readTail}. */
+export interface SessionHandleTailReadOptions {
+  /** Optional cancellation for backend read work. */
+  readonly signal?: AbortSignal
+}
+
 /** One persistence event slice returned by {@link SessionHandle.read}. */
 export interface SessionHandleReadResult {
   /**
@@ -28,6 +34,33 @@ export interface SessionHandleReadResult {
   readonly eventState: SessionSeedEventState
   /** Event values in a caller-owned outer array. */
   readonly events: readonly SessionEvent[]
+}
+
+/**
+ * One stored log's trailing window plus the logical coordinates that place it
+ * inside the log without reading (or counting) the whole artifact.
+ */
+export interface SessionHandleTailReadResult {
+  /**
+   * Whether event values are exclusively owned or shared only after deep
+   * freezing. Slicing preserves the producer's state even when no events remain.
+   */
+  readonly eventState: SessionSeedEventState
+  /**
+   * The log's trailing events in seq order. Always the last
+   * `min(requested, logLength)` events, so `events[i].seq === baseSeq + i`.
+   */
+  readonly events: readonly SessionEvent[]
+  /**
+   * Logical event count of the stored contiguous log — the same count a full
+   * {@link SessionHandle.read} would see, never the window length.
+   */
+  readonly logLength: SessionLogOffset
+  /**
+   * Logical seq of the first window event: `logLength - events.length`. It is
+   * the true position of the window, never derivable from the window alone.
+   */
+  readonly baseSeq: SessionLogOffset
 }
 
 /** Options for {@link SessionHandle.append}. */
@@ -81,6 +114,29 @@ export interface SessionHandle extends AsyncDisposable {
    * @returns the caller-owned outer slice plus the ownership state of its event values.
    */
   read(offset?: number, length?: number, options?: SessionHandleReadOptions): Promise<SessionHandleReadResult>
+
+  /**
+   * Read the stored log's trailing window.
+   *
+   * The returned window is the last `min(maxEvents, logLength)` events of the
+   * same contiguous, torn-tail-safe logical log {@link read} serves, so for the
+   * same stored state `events` equals `read(baseSeq, events.length)`'s events
+   * and `logLength`/`baseSeq` are the real coordinates — a caller MUST NOT
+   * infer either from the window length. A backend may implement this by
+   * decoding only the tail, or by decoding the whole log and slicing it; the
+   * result is identical, the cost is not.
+   *
+   * Backends without a tail decoder omit this member: callers treat absence as
+   * "read the full log instead". Window decoding validates the window and its
+   * coordinates, and a backend that reads only the tail may not inspect (or
+   * report) corruption earlier in the log; a full read remains the validating
+   * path.
+   * @param maxEvents - maximum window length; `0` returns an empty window with
+   *   the exact `logLength`.
+   * @param options - optional cancellation.
+   * @returns the trailing window plus its logical coordinates.
+   */
+  readTail?(maxEvents: number, options?: SessionHandleTailReadOptions): Promise<SessionHandleTailReadResult>
 
   /**
    * Append a contiguous batch continuing the current logical end. The first
