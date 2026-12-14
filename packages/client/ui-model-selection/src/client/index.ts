@@ -26,12 +26,14 @@ import { modelSelectable, type ModelDirectoryState } from './directory.ts'
 import { ModelDirectoryResolver } from './service.ts'
 import type { ModelSelectInjected } from './slots.ts'
 import { ModelSelect } from './ModelSelect.tsx'
-import { en, ja, es, fr, de, ru, pt, zh, type ModelKey } from './locales.ts'
+import { NS, en, ja, es, fr, de, ru, pt, zh, type ModelKey } from './locales.ts'
 import { orderModelProviders } from './provider-order.ts'
 
 export { ModelDirectory } from './directory.ts'
 export type { ModelDirectoryState } from './directory.ts'
 export { ModelDirectoryResolver } from './service.ts'
+export { SubagentModelLabel } from './SubagentModelLabel.tsx'
+export type { SubagentModelLabelProps } from './SubagentModelLabel.tsx'
 export type { ModelLabelOwner, ModelSelectInjected } from './slots.ts'
 export type { ModelKey } from './locales.ts'
 
@@ -99,9 +101,6 @@ function selectionOf(state: ModelDirectoryState, id: string): ModelSelection | u
   return undefined
 }
 
-/** Dictionary namespace owned by this plugin. */
-const NS = 'model'
-
 /**
  * Required services: the contribution registry, the seat's slot registry, locale, the service's own faces, and the
  * `uiResponsive` owner of the seat's `useMobile` prop.
@@ -167,7 +166,10 @@ export function apply(ctx: ClientContext): void {
     }), 'ui-model-selection: /model contribution')
   })
 
-  // Entry 2: the composer's named model seat over the SAME directory.
+  // Entry 2: the composer's named model seat over the SAME directory. A Session
+  // without an Agent-bound selection (a one-shot or unknown-mode addressed
+  // subagent) renders the seat's read-only route label there instead, so its
+  // model sits beside the send control like the main session's.
   ctx.inject(['slots', 'modelDirectories'], (scope: ClientContext) => {
     const models = scope.modelDirectories
     const sessions = scope.sessions

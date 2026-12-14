@@ -43,6 +43,7 @@ import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/d
 // Type-only: the `useMobile` standard prop merge.
 import type {} from '@deepseek-ai/dsh-client-ui-responsive/client'
 import type { ModelLabelOwner, ModelMenuControls, ModelMenuPaneRef, ModelSelectInjected } from './slots.ts'
+import { SubagentModelLabel } from './SubagentModelLabel.tsx'
 import css from './ModelSelect.module.css'
 import { TextSearchIndex } from '@deepseek-ai/dsh-util-text-search'
 import { orderModelProviders } from './provider-order.ts'
@@ -265,7 +266,10 @@ export function ModelSelect(
   }, [changeQuery])
   const dismissToast = useCallback((): void => { setToast(null) }, [])
 
-  if (!available) return null
+  // A Session without an Agent-bound selection (a one-shot or unknown-mode
+  // addressed subagent) has nothing to open: the same seat shows the route it
+  // actually ran instead of disappearing beside the send button.
+  if (!available) return <SubagentModelLabel state={state} t={t} />
 
   const show = (): void => {
     setSelectionFocus(false)
