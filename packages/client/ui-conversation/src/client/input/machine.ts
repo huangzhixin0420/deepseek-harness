@@ -3,10 +3,13 @@
  * Events in, effects out; zero React / DOM / cordis. Package-private; the
  * SessionInput shell owns editor state and executes the returned effects.
  *
- * Claimed commands and ordinary messages occupy the one frozen in-flight
- * slot. A message stays in the read-only editor until the Host accepts it;
- * only then does the editor clear, and a refusal or failure returns it to
- * editing unchanged.
+ * A claimed command occupies the one frozen in-flight slot until it settles.
+ * Entering an ordinary message commits its draft, so the editor clears
+ * immediately and the sent content lives only in the Session echo; the slot
+ * opens again as soon as that echo is published, because the message is no
+ * longer the composer's. A refusal or a failure before acceptance restores the
+ * captured draft, chips, quotes, and attachments; acceptance is the echo's
+ * business and changes nothing here.
  */
 import type { InputSubmitMode, MessageSubmission } from '../contract/composer-submission.ts'
 import type { DraftQuote, Occurrence } from '../contract/draft-editor.ts'
@@ -46,6 +49,12 @@ export class SubmitMachine {
     readonly attempt: SubmitAttempt
     readonly controller: AbortController
   } | undefined
+  /**
+   * Ordinary messages whose echo already owns their draft, keyed by attempt
+   * sequence: the composer no longer waits for them, but their cancellation
+   * must still abort the pending prompt and a failure still restores the draft.
+   */
+  private readonly handedOff = new Map<number, AbortController>()
 
   /** Read-only snapshot of the submit-plane state. */
   get state(): SubmitSnapshot {
@@ -65,9 +74,14 @@ export class SubmitMachine {
     }
   }
 
-  /** The attempt of the message being sent; undefined outside the sending phase. */
-  get sendingAttempt(): SubmitAttempt | undefined {
-    return this.phase === 'sending' ? this.inflight?.attempt : undefined
+  /**
+   * Whether one attempt still owns the composer's frozen slot or a published
+   * echo, so its settlement still decides the composer's state.
+   * @param attempt - candidate attempt.
+   * @returns true while this machine still tracks the attempt.
+   */
+  owns(attempt: SubmitAttempt): boolean {
+    return this.inflight?.attempt.seq === attempt.seq || this.handedOff.has(attempt.seq)
   }
 
   /**
@@ -83,6 +97,7 @@ export class SubmitMachine {
       case 'adjudicated': return this.onAdjudicated(ev.attempt, ev.outcome)
       case 'adjudication-failed': return this.onAdjudicationFailed(ev.attempt, ev.message)
       case 'submit-settled': return this.onSubmitSettled(ev)
+      case 'echo-published': return this.onEchoPublished(ev.attempt)
       case 'sink-settled': return this.onSinkSettled(ev)
       case 'release': return this.onRelease()
       default: return unreachable(ev)
@@ -128,11 +143,19 @@ export class SubmitMachine {
     return attempt
   }
 
-  /** Send the frozen message; the editor stays read-only until the Host accepts it. */
+  /**
+   * Commit and send the frozen message: the composer clears at once and stays
+   * read-only only until the Session publishes the message's echo, which
+   * hands the draft over ({@link onEchoPublished}). A sink settlement that
+   * failed before acceptance restores the captured draft.
+   */
   private send(attempt: SubmitAttempt): readonly InputEffect[] {
     this.claim = undefined
     this.phase = 'sending'
-    return [{ type: 'default-sink', attempt, draft: attempt.draftSnapshot, mode: attempt.mode }]
+    return [
+      { type: 'commit-draft', retainSuffixOf: null },
+      { type: 'default-sink', attempt, draft: attempt.draftSnapshot, mode: attempt.mode },
+    ]
   }
 
   private onEnter(ev: Extract<InputEvent, { type: 'enter' }>): readonly InputEffect[] {
@@ -202,13 +225,33 @@ export class SubmitMachine {
     return text === undefined ? [] : [{ type: 'notice', level: 'error', text }]
   }
 
-  /** An accepted message clears the editor; a refused or failed one returns to editing unchanged. */
+  /**
+   * The message's echo now owns its draft: free the frozen slot so the
+   * composer is ready for the next message, and keep the attempt abortable and
+   * restorable until its settlement arrives.
+   */
+  private onEchoPublished(attempt: SubmitAttempt): readonly InputEffect[] {
+    const flight = this.inflight
+    if (this.phase !== 'sending' || flight === undefined || flight.attempt.seq !== attempt.seq) return []
+    this.inflight = undefined
+    this.handedOff.set(attempt.seq, flight.controller)
+    this.phase = 'plain'
+    return []
+  }
+
+  /** The draft cleared at send time; only a refused or failed message restores it. */
   private onSinkSettled(ev: Extract<InputEvent, { type: 'sink-settled' }>): readonly InputEffect[] {
     const flight = this.inflight
-    if (this.phase !== 'sending' || flight === undefined || flight.attempt.seq !== ev.attempt.seq) return []
-    this.inflight = undefined
-    this.phase = 'plain'
-    const effects: InputEffect[] = ev.ok ? [{ type: 'commit-draft', retainSuffixOf: null }] : []
+    const controller = this.handedOff.get(ev.attempt.seq)
+    if (flight?.attempt.seq === ev.attempt.seq && this.phase === 'sending') {
+      this.inflight = undefined
+      this.phase = 'plain'
+    } else if (controller !== undefined) {
+      this.handedOff.delete(ev.attempt.seq)
+    } else {
+      return []
+    }
+    const effects: InputEffect[] = ev.ok ? [] : [{ type: 'restore-draft', attempt: ev.attempt }]
     const text = ev.message ?? ev.outcome?.text
     if (text !== undefined) {
       effects.push({ type: 'notice', level: ev.ok && ev.outcome?.kind !== 'error' ? 'info' : 'error', text })
@@ -221,6 +264,8 @@ export class SubmitMachine {
       this.inflight.controller.abort()
       this.inflight = undefined
     }
+    for (const controller of this.handedOff.values()) controller.abort()
+    this.handedOff.clear()
     this.phase = 'plain'
     this.claim = undefined
     return []

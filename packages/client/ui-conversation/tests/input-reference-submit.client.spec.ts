@@ -1,7 +1,7 @@
 /**
  * Reference-submit transaction coverage: chips serialize through their
- * owner, stay resident through Host rejection, and clear only after an
- * accepted prompt.
+ * owner, clear with the committed draft at send time, and return with their
+ * quotes and attachments when the Host rejects the prompt.
  */
 import { describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
@@ -71,7 +71,7 @@ describe('reference submission', () => {
     })
   })
 
-  it('retains the chip on Host failure and clears it only after a later accepted retry', async () => {
+  it('restores the chip on Host failure and clears it again on the accepted retry', async () => {
     const serializeReference = vi.fn(() => Promise.resolve(mention))
     const sink = vi.fn<(
       _text: string,
@@ -99,8 +99,9 @@ describe('reference submission', () => {
     })
 
     shell.submit('queue')
-    // The composer keeps the sent draft, read-only, until the Host answers.
-    expect(shell.snapshot).toMatchObject({ phase: 'sending', draft: `${mention} ` })
+    // The committed draft and its chip leave the composer at send time; the
+    // failed prompt restores both from the attempt.
+    expect(shell.snapshot).toMatchObject({ phase: 'sending', draft: '', occurrences: [] })
     await vi.waitFor(() => {
       expect(shell.snapshot.phase).toBe('plain')
     })
@@ -115,16 +116,18 @@ describe('reference submission', () => {
     })
 
     shell.submit('queue')
-    expect(shell.snapshot).toMatchObject({ phase: 'sending', draft: `${mention} ` })
+    expect(shell.snapshot).toMatchObject({ phase: 'sending', draft: '' })
+    await vi.waitFor(() => {
+      expect(sink).toHaveBeenNthCalledWith(2, mention, [], 'queue', expect.any(AbortSignal), expect.any(Function))
+    })
     await vi.waitFor(() => {
       expect(shell.snapshot.draft).toBe('')
     })
-    expect(sink).toHaveBeenNthCalledWith(2, mention, [], 'queue', expect.any(AbortSignal), expect.any(Function))
     expect(shell.snapshot.occurrences).toEqual([])
     expect(serializeReference).toHaveBeenCalledTimes(2)
   })
 
-  it('blocks submission and retains the chip when its owner cannot serialize it', async () => {
+  it('restores the chip when its owner cannot serialize it', async () => {
     const sink = vi.fn()
     const inputTriggers = {
       serializeReference: () => Promise.reject(new Error('reference codec unavailable')),
@@ -139,7 +142,8 @@ describe('reference submission', () => {
     })
     chip(shell)
     shell.submit()
-    // The serializer rejection settles the send as failed; the draft never left.
+    // The serializer rejection settles the send as failed; the cleared draft
+    // and its chip return before the notice lands.
     await vi.waitFor(() => {
       expect(shell.snapshot.phase).toBe('plain')
     })
@@ -165,11 +169,11 @@ describe('reference submission', () => {
     shell.setDraft('send this')
     shell.submit()
     expect(signal?.aborted).toBe(false)
-    shell.dispose()
+    expect(shell.dispose()).toEqual([])
     expect(signal?.aborted).toBe(true)
     expect(shell.snapshot.phase).toBe('plain')
-    // The Host never accepted the message, so the composer still holds it.
-    expect(shell.snapshot.draft).toBe('send this')
+    // A disposed shell cannot restore the draft; the send-time clear stands.
+    expect(shell.snapshot.draft).toBe('')
   })
 
   it('retains a rejected default message without duplicating its prompt error notice', async () => {
@@ -199,7 +203,7 @@ describe('reference submission', () => {
     shell.submit()
     shell.submit()
     expect(sink).toHaveBeenCalledTimes(1)
-    expect(shell.snapshot).toMatchObject({ phase: 'sending', draft: 'first' })
+    expect(shell.snapshot).toMatchObject({ phase: 'sending', draft: '' })
     expect(shell.requestDraftInitialization({ prompt: 'replacement', clearPreviousDraft: true })).toBe('blocked')
 
     settlements[0]?.({ kind: 'error' })
