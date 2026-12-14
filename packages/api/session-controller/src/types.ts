@@ -409,7 +409,13 @@ export interface SessionPageRequest {
   readonly throughSeq?: number
   readonly beforeSeq?: number
   readonly maxMessages?: number
-  /** Stop at a Turn start after both minima, unless maxMessages or history exhaustion wins. */
+  /**
+   * Hard cap on page length in contiguous events. The page keeps at most this
+   * many trailing events and may end inside a partial Turn; omission retains
+   * message-only paging.
+   */
+  readonly maxEvents?: number
+  /** Stop at a Turn start after both minima, unless maxMessages, maxEvents, or history exhaustion wins. */
   readonly turnWindow?: {
     /** Minimum append-origin user/assistant messages; must not exceed maxMessages. */
     readonly minMessages: number
@@ -418,10 +424,28 @@ export interface SessionPageRequest {
   }
 }
 
-/** One live event request for a durable Session address. */
-export interface SessionFollowRequest extends Pick<SessionPageRequest, 'maxMessages' | 'turnWindow'> {
+/** One background-activation request for a durable Session address. */
+export interface SessionActivateRequest {
   readonly address: SessionAddress
-  /** Request background activation; omission leaves the read passive. */
+}
+
+/**
+ * Receipt that background activation was admitted. A live Session is already
+ * activated and a direct subagent is never activated, so both return the same
+ * receipt without starting work.
+ */
+export interface SessionActivateValue {
+  readonly accepted: true
+}
+
+/** One live event request for a durable Session address. */
+export interface SessionFollowRequest extends Pick<SessionPageRequest, 'maxMessages' | 'maxEvents' | 'turnWindow'> {
+  readonly address: SessionAddress
+  /**
+   * Start background activation before the opening snapshot; omission leaves
+   * the read passive. The Web Client omits it and requests activation through
+   * `session/activate` after it applied that snapshot.
+   */
   readonly activate?: boolean
   /** Include process-local assistant presentation frames for the Web client. */
   readonly assistantStream?: true

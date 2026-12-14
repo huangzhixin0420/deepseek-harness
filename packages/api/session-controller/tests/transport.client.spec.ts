@@ -19,6 +19,8 @@ import {
 import type { SessionRemotes } from '../src/client/sessions/remotes.ts'
 import type {
   SessionAddress,
+  SessionActivateRequest,
+  SessionActivateValue,
   SessionAssistantStreamBaseline,
   SessionAssistantStreamFrame,
   SessionControlFrame,
@@ -31,7 +33,7 @@ import type {
   SessionWireEvent,
 } from '../src/types.ts'
 
-type SessionTransportRemote = Pick<SessionRemote, 'control' | 'follow' | 'page'>
+type SessionTransportRemote = Pick<SessionRemote, 'activate' | 'control' | 'follow' | 'page'>
 
 const ADDRESS: SessionAddress = { kind: 'session', sessionId: 'session-1' as never }
 const AVAILABLE_CONNECTION = {
@@ -99,6 +101,7 @@ interface FollowGeneration {
 class ScriptedSessionRemote implements SessionTransportRemote {
   readonly followRequests: SessionFollowRequest[] = []
   readonly pageRequests: SessionPageRequest[] = []
+  readonly activateRequests: SessionActivateRequest[] = []
   readonly signals: AbortSignal[] = []
 
   constructor(
@@ -106,7 +109,16 @@ class ScriptedSessionRemote implements SessionTransportRemote {
     private readonly pages: RemoteResult<SessionEventsPage>[],
     private readonly controlFrames: readonly SessionControlFrame[] = [],
     private readonly holdControl = true,
+    private readonly activations: (RemoteResult<SessionActivateValue> | Promise<RemoteResult<SessionActivateValue>> | Error)[] = [],
   ) {}
+
+  activate(request: SessionActivateRequest): Promise<RemoteResult<SessionActivateValue>> {
+    this.activateRequests.push(request)
+    const scripted = this.activations.shift()
+    return scripted instanceof Error
+      ? Promise.reject(scripted)
+      : Promise.resolve(scripted ?? { ok: true, value: { accepted: true } })
+  }
 
   follow(request: SessionFollowRequest, signal = new AbortController().signal): RemoteStreamHandle<SessionFollowFrame, never> {
     return streamHandle(this.followFrames(request, signal))
@@ -327,7 +339,7 @@ describe('Session Client stream adapters', () => {
     await stream.open({})
     await vi.waitFor(() => { expect(changes).toHaveLength(2) })
 
-    expect(remote.followRequests).toEqual([{ address: ADDRESS, activate: true, assistantStream: true }])
+    expect(remote.followRequests).toEqual([{ address: ADDRESS, assistantStream: true }])
     expect(changes).toMatchObject([
       { type: 'replace', page: { assistantStream: baseline } },
       { type: 'assistant-stream', frame },
@@ -383,7 +395,7 @@ describe('Session Client stream adapters', () => {
         code: 'gateway/internal',
         message: 'session event stream emitted an entry before its opening cursor',
       })
-      expect(remote.followRequests).toEqual([{ address: ADDRESS, activate: true, assistantStream: true }])
+      expect(remote.followRequests).toEqual([{ address: ADDRESS, assistantStream: true }])
     } finally {
       await stream.dispose()
     }
@@ -523,6 +535,147 @@ describe('Session Client stream adapters', () => {
     await stream.dispose()
   })
 
+  it('requests activation once, only when its consumer asks after the opening snapshot', async () => {
+    const remote = new ScriptedSessionRemote([{ frames: [snapshot(0, [entry(0)])], hold: true }], [])
+    const pendingOnPublish: number[] = []
+    const failed = vi.fn()
+    const stream = new SessionEventStream(sessionClient(remote), ADDRESS, {
+      publish: () => { pendingOnPublish.push(remote.activateRequests.length) },
+      failed,
+    })
+    try {
+      await stream.open({})
+      // Neither the follow request nor the delivered opening asks the Host to activate.
+      expect(remote.followRequests).toEqual([{ address: ADDRESS, assistantStream: true }])
+      expect(pendingOnPublish).toEqual([0])
+      await Promise.resolve()
+      expect(remote.activateRequests).toEqual([])
+      stream.activate()
+      stream.activate()
+      await vi.waitFor(() => {
+        expect(remote.activateRequests).toEqual([{ address: ADDRESS }])
+      })
+      expect(failed).not.toHaveBeenCalled()
+    } finally {
+      await stream.dispose()
+    }
+  })
+
+  it('reuses its one activation when a reconnect reopens follow', async () => {
+    const remote = new ScriptedSessionRemote([
+      { frames: [snapshot(0, [entry(0)])], terminal: new RemoteStreamCarrierError('lost') },
+      { frames: [snapshot(1, [entry(0), entry(1)])], hold: true },
+    ], [])
+    const stream = new SessionEventStream(sessionClient(remote), ADDRESS, {
+      publish: vi.fn(),
+      failed: vi.fn(),
+    })
+    try {
+      await stream.open({})
+      stream.activate()
+      await vi.waitFor(() => { expect(remote.followRequests).toHaveLength(2) })
+      stream.activate()
+      expect(remote.activateRequests).toEqual([{ address: ADDRESS }])
+    } finally {
+      await stream.dispose()
+    }
+  })
+
+  it('never activates a direct subagent address', async () => {
+    const child: SessionAddress = {
+      kind: 'subagent',
+      parentSessionId: 'parent-1' as never,
+      childSessionId: 'child-1' as never,
+      mode: 'continuable',
+    }
+    const remote = new ScriptedSessionRemote([{ frames: [snapshot(0, [entry(0)])], hold: true }], [])
+    const stream = new SessionEventStream(sessionClient(remote), child, { publish: vi.fn(), failed: vi.fn() })
+    try {
+      await stream.open({})
+      stream.activate()
+      await vi.waitFor(() => { expect(remote.followRequests).toHaveLength(1) })
+      expect(remote.activateRequests).toEqual([])
+    } finally {
+      await stream.dispose()
+    }
+  })
+
+  it('contains a refused activation and releases it for a later call', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const remote = new ScriptedSessionRemote(
+      [{ frames: [snapshot(0, [entry(0)])], hold: true }],
+      [],
+      [],
+      true,
+      [
+        { ok: false, error: new RemoteError('gateway/internal', 'activation unavailable', {}) },
+      ],
+    )
+    const failed = vi.fn()
+    const stream = new SessionEventStream(sessionClient(remote), ADDRESS, { publish: vi.fn(), failed })
+    try {
+      await stream.open({})
+      stream.activate()
+      await vi.waitFor(() => { expect(remote.activateRequests).toHaveLength(1) })
+      await vi.waitFor(() => { expect(error).toHaveBeenCalledWith(expect.stringContaining('Session activation failed'), expect.objectContaining({ message: 'activation unavailable' })) })
+      // A released request never becomes a journal failure; the next call retries it.
+      stream.activate()
+      await vi.waitFor(() => { expect(remote.activateRequests).toHaveLength(2) })
+      expect(failed).not.toHaveBeenCalled()
+    } finally {
+      await stream.dispose()
+      error.mockRestore()
+    }
+  })
+
+  it('contains a rejected activation without failing the journal', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const remote = new ScriptedSessionRemote(
+      [{ frames: [snapshot(0, [entry(0)])], hold: true }],
+      [],
+      [],
+      true,
+      [new Error('activation rpc lost')],
+    )
+    const failed = vi.fn()
+    const stream = new SessionEventStream(sessionClient(remote), ADDRESS, { publish: vi.fn(), failed })
+    try {
+      await stream.open({})
+      stream.activate()
+      await vi.waitFor(() => { expect(error).toHaveBeenCalledWith(expect.stringContaining('Session activation failed'), expect.any(Error)) })
+      expect(failed).not.toHaveBeenCalled()
+    } finally {
+      await stream.dispose()
+      error.mockRestore()
+    }
+  })
+
+  it('stays silent when a refused activation settles after its own teardown', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const settle = Promise.withResolvers<RemoteResult<SessionActivateValue>>()
+    const remote = new ScriptedSessionRemote(
+      [{ frames: [snapshot(0, [entry(0)])], hold: true }],
+      [],
+      [],
+      true,
+      [settle.promise],
+    )
+    const failed = vi.fn()
+    const stream = new SessionEventStream(sessionClient(remote), ADDRESS, { publish: vi.fn(), failed })
+    try {
+      await stream.open({})
+      stream.activate()
+      await vi.waitFor(() => { expect(remote.activateRequests).toHaveLength(1) })
+      await stream.dispose()
+      settle.resolve({ ok: false, error: new RemoteError('gateway/cancelled', 'cancelled', {}) })
+      await expect(settle.promise).resolves.toBeDefined()
+      expect(error).not.toHaveBeenCalled()
+      expect(failed).not.toHaveBeenCalled()
+    } finally {
+      error.mockRestore()
+    }
+  })
+
   it('binds an event journal to one address and publishes replace, append, and prepend changes', async () => {
     const remote = new ScriptedSessionRemote(
       [{
@@ -548,7 +701,7 @@ describe('Session Client stream adapters', () => {
     await stream.prepend({ beforeSeq: 2, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } })
 
     expect(remote.followRequests).toEqual([{
-      address: ADDRESS, activate: true, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 },
+      address: ADDRESS, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 },
     }])
     expect(remote.pageRequests).toEqual([
       { address: ADDRESS, throughSeq: 4, beforeSeq: 2, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
@@ -586,8 +739,8 @@ describe('Session Client stream adapters', () => {
     await vi.waitFor(() => { expect(remote.followRequests).toHaveLength(2) })
 
     expect(remote.followRequests).toEqual([
-      { address: ADDRESS, activate: true, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
-      { address: ADDRESS, activate: true, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
+      { address: ADDRESS, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
+      { address: ADDRESS, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
     ])
     expect(remote.pageRequests).toEqual([])
     expect(changes.map(change => change.type)).toEqual(['replace', 'append', 'replace'])
@@ -617,8 +770,8 @@ describe('Session Client stream adapters', () => {
     finish.resolve(undefined)
     await vi.waitFor(() => { expect(remote.followRequests).toHaveLength(2) })
     expect(remote.followRequests).toEqual([
-      { address: ADDRESS, activate: true, assistantStream: true },
-      { address: ADDRESS, activate: true, assistantStream: true },
+      { address: ADDRESS, assistantStream: true },
+      { address: ADDRESS, assistantStream: true },
     ])
     expect(remote.pageRequests).toEqual([])
     await stream.dispose()

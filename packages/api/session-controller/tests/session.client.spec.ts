@@ -21,7 +21,7 @@ import type { SessionFollowRequest, SessionEventsPage, SessionPageRequest } from
 import { entries, ev, historyValue, plainTurn } from './event-script.client.ts'
 import { sessionBench } from './remote/bench.client.ts'
 import {
-  FOLLOW, PAGE, err, followScript, followSnapshot, frame, history, pageRule, pushEvent,
+  ACTIVATE, FOLLOW, PAGE, err, followScript, followSnapshot, frame, history, pageRule, pushEvent,
 } from './remote/session.client.ts'
 
 /** A Session talks through the Gateway client; its dependency cone is the Typert registry and the Connection. */
@@ -359,7 +359,12 @@ describe('paging', () => {
     await session.open()
     await session.loadOlder()
     const snapshot = session.getSnapshot()
-    expect(mock.log.requests(FOLLOW)).toMatchObject([{ maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } }])
+    // The opening request caps the first screen in events; loadOlder keeps the
+    // message-only window and never inherits the event cap.
+    expect(mock.log.requests(FOLLOW)).toEqual([{
+      address: ADDRESS, assistantStream: true,
+      maxEvents: 500, maxMessages: 50, turnWindow: { minMessages: 20, minTurns: 2 },
+    }])
     expect(mock.log.requests(PAGE)).toEqual([
       { address: ADDRESS, throughSeq: 11, beforeSeq: 6, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
     ])
@@ -838,6 +843,46 @@ describe('paging', () => {
   })
 })
 
+describe('Session activation', () => {
+  it('bridges activation to the open journal once, and only after that journal opened', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    // Cold: no journal exists yet, so nothing reaches the Host.
+    session.activate()
+    expect(mock.log.requests(ACTIVATE)).toEqual([])
+
+    await session.open()
+    expect(mock.log.requests(ACTIVATE)).toEqual([])
+
+    session.activate()
+    session.activate()
+    await vi.waitFor(() => {
+      expect(mock.log.requests(ACTIVATE)).toEqual([{ address: ADDRESS }])
+    })
+  })
+
+  it('keeps its one activation across a reconnect that reopens follow', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID)
+    await session.open()
+    session.activate()
+    await vi.waitFor(() => { expect(mock.log.requests(ACTIVATE)).toHaveLength(1) })
+
+    mock.streams.fail(FOLLOW, new RemoteStreamCarrierError('session journal lost'))
+    await vi.waitFor(() => { expect(mock.log.requests(FOLLOW)).toHaveLength(2) })
+    session.activate()
+    expect(mock.log.requests(ACTIVATE)).toHaveLength(1)
+  })
+
+  it('never activates a direct-subagent transport', async ({ mock, start }) => {
+    const session = await sessionBench(mock, start, SID, {
+      address: { parentSessionId: PARENT, childSessionId: SID, mode: 'continuable' },
+    })
+    await session.open()
+    session.activate()
+    await vi.waitFor(() => { expect(mock.log.requests(FOLLOW)).toHaveLength(1) })
+    expect(mock.log.requests(ACTIVATE)).toEqual([])
+  })
+})
+
 describe('prompt and cancel errors', () => {
   const CHILD = { parentSessionId: PARENT, childSessionId: SID, mode: 'continuable' } as const
 
@@ -852,7 +897,7 @@ describe('prompt and cancel errors', () => {
     expect(steered).toEqual({ ok: true, value: { accepted: true } })
     expect(cancelled).toEqual({ ok: true, value: { accepted: true } })
     expect(mock.log.requests(FOLLOW)).toEqual([
-      { address: { kind: 'subagent', ...CHILD }, activate: true, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
+      { address: { kind: 'subagent', ...CHILD }, assistantStream: true, maxEvents: 500, maxMessages: 50, turnWindow: { minMessages: 20, minTurns: 2 } },
     ])
     expect(mock.log.requests(PAGE)).toEqual([])
     // The prompt mode crosses the wire as the request's delivery.
@@ -960,7 +1005,7 @@ describe('prompt and cancel errors', () => {
     expect(mock.log.requests('subagents/prompt')).toMatchObject([{ childSessionId: SID }])
     expect(mock.log.calls('subagents/interruptByUser').map(call => call.args)).toEqual([[SID]])
     expect(mock.log.requests(FOLLOW)).toEqual([
-      { address: { kind: 'subagent', ...CHILD, mode: 'one-shot' }, activate: true, assistantStream: true, maxMessages: 500, turnWindow: { minMessages: 50, minTurns: 2 } },
+      { address: { kind: 'subagent', ...CHILD, mode: 'one-shot' }, assistantStream: true, maxEvents: 500, maxMessages: 50, turnWindow: { minMessages: 20, minTurns: 2 } },
     ])
     expect(mock.log.requests(PAGE)).toEqual([])
     expect(mock.log.requests('session/cancel')).toEqual([])

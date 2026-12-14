@@ -162,6 +162,15 @@ export class ApiSessionAgentController {
     return this.resolve(observation.header.id, observation)
   }
 
+  /**
+   * Whether one ordinary Session is live or already being prepared.
+   * @param sessionId - ordinary Session identity.
+   * @returns whether a caller joins that work instead of paying a cold resume of its own.
+   */
+  isAgentLiveOrPreparing(sessionId: SessionId): boolean {
+    return this.ctx.agents.get(sessionId) !== undefined || this.resumes.has(sessionId)
+  }
+
   private async resolve(
     sessionId: SessionId,
     observation?: SessionObservation,
@@ -286,7 +295,15 @@ export class ApiSessionAgentController {
   private async resume(sessionId: SessionId, supplied?: SessionObservation): Promise<Agent> {
     if (supplied !== undefined) return this.resumeObserved(sessionId, supplied)
     try {
-      using observation = await this.ctx.sessionQuery.observeSession(sessionId)
+      // Resuming needs the header and the recorded preset, never the event
+      // list: the Agent loop reads the complete log itself when it takes the
+      // write handle. A tail window answers both, so a Session with a usable
+      // projection checkpoint is not decoded twice for one resume. A window
+      // that cannot prove `agentPreset` falls back to the complete read, so a
+      // preset recorded in the prefix is never mistaken for the header's.
+      using observation = await this.ctx.sessionQuery.observeSession(sessionId, {
+        window: { requiredKeys: ['agentPreset'] },
+      })
       return await this.resumeObserved(sessionId, observation)
     } catch (error: unknown) {
       if (error instanceof SessionQueryError
