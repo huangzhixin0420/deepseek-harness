@@ -825,6 +825,107 @@ describe('CatalogTree', () => {
   })
 
 
+  /** Row labels in the order the tree renders them. */
+  const rowOrder = (): string[] => screen.getAllByRole('treeitem')
+    .map(row => row.getAttribute('aria-label')?.split(' ')[0] ?? '')
+
+  it('lists running members first while each group keeps catalog order', () => {
+    const entries: CatalogFixture['entries'] = [
+      { id: 'idle-a' as SessionId, mode: 'one-shot', label: 'idle-a', activity: 'inactive' },
+      { id: 'run-a' as SessionId, mode: 'continuable', label: 'run-a', activity: 'running' },
+      { id: 'idle-b' as SessionId, mode: 'one-shot', label: 'idle-b', activity: 'inactive' },
+      { id: 'run-b' as SessionId, mode: 'continuable', label: 'run-b', activity: 'running' },
+      { id: 'idle-c' as SessionId, mode: 'continuable', label: 'idle-c', activity: 'inactive' },
+    ]
+    const view = render(<HeaderCatalog {...props(catalog({ entries }))} />)
+    expect(rowOrder()).toEqual(['run-a', 'run-b', 'idle-a', 'idle-b', 'idle-c'])
+
+    view.rerender(<HeaderCatalog {...props(catalog({
+      entries: entries.map(entry => ({ ...entry, activity: 'running' as const })),
+    }))} />)
+    // An all-running level keeps the catalog's own event order.
+    expect(rowOrder()).toEqual(['idle-a', 'run-a', 'idle-b', 'run-b', 'idle-c'])
+  })
+
+  it('keeps completed, never-run, and external members in catalog order after running members', () => {
+    const completed = 'completed' as SessionId
+    const external = 'external' as SessionId
+    const running = 'running' as SessionId
+    const neverRun = 'never-run' as SessionId
+    const entries: CatalogFixture['entries'] = [
+      { id: completed, mode: 'continuable', label: 'completed', activity: 'inactive' },
+      { id: external, mode: 'external', label: 'external', activity: 'running' },
+      { id: running, mode: 'continuable', label: 'running', activity: 'running' },
+      { id: neverRun, mode: 'one-shot', label: 'never-run', activity: 'inactive' },
+    ]
+    // The Session list is replaced whole, so every row brings its own summary.
+    const summaries: Record<SessionId, SessionSummary> = {
+      [completed]: {
+        ...summary(completed, 1),
+        projectionValues: { subagentTiming: { settledMs: 1_000, lastTurnCompleted: true } },
+      },
+      [external]: { ...summary(external, 1), running: true },
+      [running]: { ...summary(running, 1), running: true },
+      [neverRun]: summary(neverRun, 1),
+    }
+    render(<HeaderCatalog {...props(catalog({ entries }), {}, summaries)} />)
+    expect(rowOrder()).toEqual(['running', 'completed', 'external', 'never-run'])
+    expect(screen.getByRole('treeitem', { name: /^completed/ }).querySelector('[data-state="done"]')).not.toBeNull()
+    expect(screen.getByRole('treeitem', { name: /^external/ }).getAttribute('aria-disabled')).toBe('true')
+  })
+
+  it('reorders rows when a child starts running and restores catalog order when it stops', () => {
+    const first = 'idle-a' as SessionId
+    const second = 'idle-b' as SessionId
+    const base = catalog({
+      entries: [
+        { id: first, mode: 'one-shot', label: 'idle-a', activity: 'inactive' },
+        { id: second, mode: 'one-shot', label: 'idle-b', activity: 'inactive' },
+      ],
+    })
+    const view = render(<HeaderCatalog {...props(base)} />)
+    expect(rowOrder()).toEqual(['idle-a', 'idle-b'])
+
+    view.rerender(<HeaderCatalog {...props(base, {}, {
+      [first]: summary(first, 1),
+      [second]: { ...summary(second, 1), running: true },
+    })} />)
+    expect(rowOrder()).toEqual(['idle-b', 'idle-a'])
+
+    view.rerender(<HeaderCatalog {...props(base)} />)
+    expect(rowOrder()).toEqual(['idle-a', 'idle-b'])
+  })
+
+  it('orders every expanded level by activity without reordering an all-running level', () => {
+    const entries: CatalogFixture['entries'] = [
+      { id: CHILD, mode: 'continuable', label: 'worker', activity: 'running' },
+      { id: 'idle-a' as SessionId, mode: 'one-shot', label: 'idle-a', activity: 'inactive' },
+    ]
+    const nested = catalog({
+      entries: [
+        { id: GRANDCHILD, mode: 'continuable', label: 'grand-a', activity: 'inactive' },
+        { id: 'grand-b' as SessionId, mode: 'one-shot', label: 'grand-b', activity: 'running' },
+        { id: 'grand-c' as SessionId, mode: 'one-shot', label: 'grand-c', activity: 'inactive' },
+      ],
+    })
+    render(<HeaderCatalog {...props(catalog({ entries }), { [CHILD]: nested })} />)
+    expect(rowOrder()).toEqual(['worker', 'idle-a'])
+    fireEvent.click(screen.getByRole('button', { name: '展开 worker 的下级子智能体' }))
+    expect(rowOrder()).toEqual(['worker', 'grand-b', 'grand-a', 'grand-c', 'idle-a'])
+  })
+
+  it('renders no catalog rows for an empty catalog', () => {
+    const input = props(catalog({ entries: [] }))
+    render(<HeaderCatalog {...input} />)
+    expect(screen.queryAllByRole('treeitem')).toEqual([])
+    // Ordering has nothing to reorder while the derived catalog holds no entries.
+    expect(deriveCatalogs(
+      input.useSessions(state => state.projectionsBySession),
+      input.useSessions(state => state.byId),
+      input.useSessionStatus(value => value),
+    )[PARENT]?.entries).toEqual([])
+  })
+
   it('covers fallback labels and keyboard row activation', () => {
     const unlabeled = 'unlabeled' as SessionId
     const input = props(catalog({

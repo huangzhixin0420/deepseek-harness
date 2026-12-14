@@ -553,6 +553,17 @@ export function subagentActivities(
   return items
 }
 
+/** Put members that display a running state first; each group keeps the catalog's own event order. */
+function runningFirst(entries: SubagentCatalogSnapshot['entries']): SubagentCatalogSnapshot['entries'] {
+  // External membership carries no execution status, so it never joins the running group.
+  const promoted = (entry: SubagentCatalogSnapshot['entries'][number]): boolean =>
+    entry.mode !== 'external' && entry.activity === 'running'
+  const running = entries.filter(promoted)
+  return running.length === 0 || running.length === entries.length
+    ? entries
+    : running.concat(entries.filter(entry => !promoted(entry)))
+}
+
 /**
  * Build every held Session's catalog from its projection and live status.
  * @param projections - projection snapshots by Session.
@@ -570,13 +581,14 @@ export function deriveCatalogs(
     const state = snapshot.state === 'idle'
       ? projected === undefined ? 'idle' : 'ready'
       : snapshot.state === 'migration-required' && projected !== undefined ? 'ready' : snapshot.state
+    const members = (projected ?? []).map(entry => ({
+      ...entry,
+      activity: isRunning(summaries, statuses, entry.id) ? 'running' as const : 'inactive' as const,
+    }))
     return [id, {
       state,
       error: snapshot.error,
-      entries: (projected ?? []).map(entry => ({
-        ...entry,
-        activity: isRunning(summaries, statuses, entry.id) ? 'running' as const : 'inactive' as const,
-      })),
+      entries: runningFirst(members),
     } satisfies SubagentCatalogSnapshot]
   }))
 }

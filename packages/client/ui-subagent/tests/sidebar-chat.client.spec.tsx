@@ -65,14 +65,18 @@ describe('Sidebar chat address', () => {
 
 describe('Sidebar chat registration', () => {
   it('registers the resource, tab, and child slot and retains the child for the resource lifetime', async () => {
-    const release = vi.fn()
-    const reference = {
-      sessionId: CHILD,
-      ready: Promise.resolve(undefined),
-      release,
-      [Symbol.dispose]: release,
-    } as unknown as SessionReference
-    const retain = vi.fn(() => reference)
+    const references: { reference: SessionReference; release: ReturnType<typeof vi.fn> }[] = []
+    const retain = vi.fn(() => {
+      const release = vi.fn()
+      const reference = {
+        sessionId: CHILD,
+        ready: Promise.resolve(undefined),
+        release,
+        [Symbol.dispose]: release,
+      } as unknown as SessionReference
+      references.push({ reference, release })
+      return reference
+    })
     const refreshProjections = vi.fn(() => Promise.resolve())
     const list = {
       getSnapshot: () => ({
@@ -119,9 +123,11 @@ describe('Sidebar chat registration', () => {
       Object.assign(ctx, {
         uiWorkspace: { openWorkspace },
         sidebarRight: { openResource, mounted: { getSnapshot: () => onScreen } },
-        effect: (install: () => (() => void) | undefined) => {
+        effect: (install: () => (() => void) | undefined, label: string) => {
           const dispose = install()
-          if (dispose !== undefined) disposers.push(dispose)
+          // Only the drag tracker is torn down here: disposing the recent-reference
+          // cache early would leave the resource provider unable to retain again.
+          if (dispose !== undefined && label === 'ui-subagent: Session drop target') disposers.push(dispose)
           return () => {}
         },
       }),
@@ -176,28 +182,39 @@ describe('Sidebar chat registration', () => {
 
     const controller = new AbortController()
     const stream = provider!.open(subagentChatAddress(ADDRESS), { signal: controller.signal })[Symbol.asyncIterator]()
-    expect(await stream.next()).toEqual({ done: false, value: { ok: true, value: { address: ADDRESS, reference } } })
+    const firstFrame = await stream.next()
+    const [consumer, recent] = references
+    expect(firstFrame).toEqual({
+      done: false,
+      value: { ok: true, value: { address: ADDRESS, reference: consumer!.reference } },
+    })
     expect(refreshProjections).not.toHaveBeenCalled()
     expect(retain).toHaveBeenCalledWith(ADDRESS, { source: 'sidebarChat', facets: { conversation: true }, signal: controller.signal })
+    expect(retain).toHaveBeenCalledWith(ADDRESS, { source: 'sidebarChatRecent' })
     const completion = stream.next()
     await Promise.resolve()
     controller.abort()
     expect(await completion).toEqual({ done: true, value: undefined })
-    expect(release).toHaveBeenCalledOnce()
+    expect(consumer!.release).toHaveBeenCalledOnce()
+    // The cache-owned reference outlives the tab so the next visit reuses the window.
+    expect(recent!.release).not.toHaveBeenCalled()
 
     const abortedAfterYield = new AbortController()
     const yielded = provider!.open(subagentChatAddress(ADDRESS), { signal: abortedAfterYield.signal })[Symbol.asyncIterator]()
     expect((await yielded.next()).done).toBe(false)
     abortedAfterYield.abort()
     expect(await yielded.next()).toEqual({ done: true, value: undefined })
-    expect(release).toHaveBeenCalledTimes(2)
+    expect(references).toHaveLength(3)
+    expect(references[2]!.release).toHaveBeenCalledOnce()
+    expect(recent!.release).not.toHaveBeenCalled()
 
     const alreadyAborted = new AbortController()
     alreadyAborted.abort()
     const stopped = provider!.open(subagentChatAddress(ADDRESS), { signal: alreadyAborted.signal })[Symbol.asyncIterator]()
     expect(await stopped.next()).toEqual({ done: true, value: undefined })
-    expect(retain).toHaveBeenCalledTimes(2)
-    expect(release).toHaveBeenCalledTimes(2)
+    expect(retain).toHaveBeenCalledTimes(3)
+    expect(references[0]!.release).toHaveBeenCalledOnce()
+    expect(references[2]!.release).toHaveBeenCalledOnce()
 
     const invalid = provider!.open('invalid', { signal: new AbortController().signal })[Symbol.asyncIterator]()
     await expect(invalid.next()).rejects.toThrow('invalid chat resource address')
