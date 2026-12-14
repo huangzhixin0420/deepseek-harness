@@ -27,7 +27,7 @@ kind: "package-reference"
 
 会话页头的普通面包屑使用会话标题。subagent 面包屑优先使用创建时的原始描述（`entry.label`），其次使用智能体名称（`entry.name`），最后回退到 Session id。普通与 subagent 面包屑标题均使用 14px 文字和 20px 行高。每个 subagent 面包屑标题都是覆盖其父会话直接目录的切换器，并把该标题对应的 Session 标为当前项；根 Session 没有切换器。[会话面板](../ui-session-panel/README.zh.md#contribute-a-section)分栏 `subagents`（order 200，标题为“子智能体”）由面板根据本包的 `sessionPanelActivities` 来源渲染，在根会话和子会话中都平铺列出本地投影中可达的全部下级子智能体。显示分栏不读取任何内容；在面包屑切换器中展开分支时准备该分支。目录缺席或为空时不渲染该分栏。选择本地 child，即可用该子会话的确切 `{parentSessionId, childSessionId, mode}` 地址打开其对话；也可以使用会话面板中本地行的行尾箭头，或面包屑切换器中非当前本地行的行尾箭头，在右侧 Sidebar 打开同一地址，并在空间允许时优先使用独立分栏。两种操作都会关闭面板浮层或该行所在的切换器菜单。
 
-本包注册 `dsh-resource://subagentchat/session/<child>?parent=<parent>&mode=<mode>` 资源与 builtin Sidebar tab 类型。资源直接根据地址保留 child 的 `SessionReference`，不刷新 parent 目录，并在 tab 记录关闭时释放 reference。tab 通过 `sidebar.chat.conversation` 渲染共享 `conversation.content` Factory，把局部 View 固定为 Chat，并省略主 Conversation 的 Header 与宽度控制。在空白 child 的 Hero 中选择工作区时，与主 Conversation 一样，把该工作区的空白 Session 打开为主 Session，并把草稿移过去。
+本包注册 `dsh-resource://subagentchat/session/<child>?parent=<parent>&mode=<mode>` 资源与 builtin Sidebar tab 类型。资源直接根据地址保留 child 的 `SessionReference`，不刷新 parent 目录，每次打开各自持有一份 reference 并在 tab 记录关闭时释放。provider 另外为最近使用的六个完整地址（含 parent 与 mode）保留一份缓存持有的引用，重新打开刚关闭的对话时可复用已打开的 Session 窗口，而不必重复 Host 的历史打开。溢出时只释放缓存自己的引用，绝不释放仍打开的 tab 持有的引用；插件卸载时释放全部缓存引用。直接导航到 subagent 的行为不变。tab 通过 `sidebar.chat.conversation` 渲染共享 `conversation.content` Factory，把局部 View 固定为 Chat，并省略主 Conversation 的 Header 与宽度控制。在空白 child 的 Hero 中选择工作区时，与主 Conversation 一样，把该工作区的空白 Session 打开为主 Session，并把草稿移过去。
 
 从会话列表拖拽根 Session 行时，如果屏幕上正显示另一个 Session，会显示放置目标。右侧侧边栏打开时，每个分栏各由一个放置目标覆盖，分栏之间的分割线和聊天区域保持可见；在某个分栏上放下时，会在该分栏中打开该 Session。侧边栏收起时，一个放置目标覆盖侧边栏打开时所占的区域，且始终位于该行被拖出的导航栏或窄窗口抽屉的右侧；侧边栏放不下时，该放置目标覆盖该栏右侧的整个区域。每个放置目标只绘制其卡片，卡片四边各内缩 8px，因此侧边栏的左边框和分栏之间的分割线保持可见；有多个分栏时，只有指针下方的放置目标显示其卡片，而指针位于输入区用于引用 Session 的放置目标上方时，每个放置目标都隐藏其卡片。放置目标显示在抽屉遮罩之上；与输入区[用于引用 Session 的放置目标](../ui-reference/README.zh.md#drag-a-session-onto-the-composer)重叠时，显示在后者之下。在此放下后，会在屏幕上那个 Session 的 Sidebar 中把被拖拽的 Session 打开为 `dsh-resource://subagentchat/session/<id>`（不带查询参数的地址）；如果已有 tab 显示该 Session，则改为显示该 tab。其 Conversation 与主 Conversation 一样接受后续提示词，该 tab 随屏幕上那个 Session 的浏览器本地 Sidebar 布局保存。tab 标题为该 Session 的显示标题。
 
@@ -41,7 +41,7 @@ kind: "package-reference"
 
 侧边栏操作的工具提示在悬停 500ms 后显示。非触摸指针悬停切换器 150ms 后打开其菜单；指针离开切换器和菜单后，经过 120ms 关闭。点击当前 Session 的标题会打开并固定菜单，并将焦点移入菜单，已固定的菜单不因指针离开而关闭；点击祖先标题则导航至该祖先。在切换器上按 ArrowDown 会打开菜单，并将焦点移至首行；菜单已打开时，焦点移入菜单，行加载完成后移至首行。点击外部或按 Escape 可关闭菜单；焦点原本位于菜单内时，Escape 将焦点送回切换器。
 
-目录行显示创建描述（缺少时使用可用的 Session title）和智能体名称，名称在同级子智能体中唯一：切换器菜单中名称位于标题下方；会话面板中每条平铺行占 28px 一行，包含状态图标、截断显示的标题、自动计算的运行中或相对时间，本地行还有行尾侧边栏箭头；该行悬停 500ms 后的悬停卡片显示标题、状态与模式、名称（`名称：…`）、嵌套下级的来源路径（`来自：…`）以及用量度量（token 总计，已结束时附带运行耗时）。没有名称的历史目录项在相同位置显示 Session id。两者均缺少时，该行仅显示名称或 Session id。导航、行身份与 Sidebar 地址始终使用 Session id。在切换器菜单中，本地行使用紧凑的 4px 垂直内边距、6px 水平内边距和 7px 间距，同时保留树的左侧偏移；当前对话在行尾显示装饰性对勾，该对勾不是操作控件，其他本地行显示侧边栏箭头。两处的箭头都是 24px 点击区域，悬停时箭头变深、没有底色。主标题使用 13px 文字，次级名称使用 12px。切换器菜单中的行将描述与名称换行完整展示（包括在触屏上），无障碍名称包含名称、模式、活动状态与度量。在切换器菜单中，running 使用共享 ongoing loading，最近一个已结束轮次正常完成的 inactive child 使用共享 success 绿点，其他 inactive child 使用共享 idle 灰点并居中于 14px 状态列，尾随列在上行显示提供方的持久化 token 用量总计、在下行显示活跃轮次耗时。在目录树中，Enter 或 Space 打开获得焦点的行，ArrowRight/ArrowLeft 展开和折叠分支，ArrowUp/ArrowDown、Home 与 End 在行间移动。没有 label 的 one-shot 行回退到其会话 id。只有确认存在下级的行才显示展开箭头。准备一层时，通过现有投影读取器依次读取其目录及直接子节点的目录，复用已完成的读取并合并进行中的请求，不递归发现更深层后代。已开始的单层读取可能在面板隐藏或菜单关闭后完成。缺少目录的行不显示展开箭头或未知标记；共享投影更新确认存在下级后显示箭头，并保持 agent 活动状态图标。读取失败时保留导航操作并提供重试。
+每层目录先列出显示运行中状态的成员，其余保持目录自身的事件顺序。目录行显示创建描述（缺少时使用可用的 Session title）和智能体名称，名称在同级子智能体中唯一：切换器菜单中名称位于标题下方；会话面板中每条平铺行占 28px 一行，包含状态图标、截断显示的标题、自动计算的运行中或相对时间，本地行还有行尾侧边栏箭头；该行悬停 500ms 后的悬停卡片显示标题、状态与模式、名称（`名称：…`）、嵌套下级的来源路径（`来自：…`）以及用量度量（token 总计，已结束时附带运行耗时）。没有名称的历史目录项在相同位置显示 Session id。两者均缺少时，该行仅显示名称或 Session id。导航、行身份与 Sidebar 地址始终使用 Session id。在切换器菜单中，本地行使用紧凑的 4px 垂直内边距、6px 水平内边距和 7px 间距，同时保留树的左侧偏移；当前对话在行尾显示装饰性对勾，该对勾不是操作控件，其他本地行显示侧边栏箭头。两处的箭头都是 24px 点击区域，悬停时箭头变深、没有底色。主标题使用 13px 文字，次级名称使用 12px。切换器菜单中的行将描述与名称换行完整展示（包括在触屏上），无障碍名称包含名称、模式、活动状态与度量。在切换器菜单中，running 使用共享 ongoing loading，最近一个已结束轮次正常完成的 inactive child 使用共享 success 绿点，其他 inactive child 使用共享 idle 灰点并居中于 14px 状态列，尾随列在上行显示提供方的持久化 token 用量总计、在下行显示活跃轮次耗时。在目录树中，Enter 或 Space 打开获得焦点的行，ArrowRight/ArrowLeft 展开和折叠分支，ArrowUp/ArrowDown、Home 与 End 在行间移动。没有 label 的 one-shot 行回退到其会话 id。只有确认存在下级的行才显示展开箭头。准备一层时，通过现有投影读取器依次读取其目录及直接子节点的目录，复用已完成的读取并合并进行中的请求，不递归发现更深层后代。已开始的单层读取可能在面板隐藏或菜单关闭后完成。缺少目录的行不显示展开箭头或未知标记；共享投影更新确认存在下级后显示箭头，并保持 agent 活动状态图标。读取失败时保留导航操作并提供重试。
 
 ### 续接对话
 
@@ -60,6 +60,10 @@ kind: "package-reference"
 <summary>实现细节——点击展开</summary>
 
 [子代理运行时](../../subagent/subagent/README.zh.md)负责 continuation 与中断；[对话参考](../ui-conversation/README.zh.md)说明编辑器行为。
+
+### 最近对话引用
+
+`SubagentChatReferenceCache`（`src/client/sidebar-chat/recent.ts`）以 `sidebarChatRecent` 来源标签为每个完整资源地址持有一个 `SessionReference`，在 tab 关闭后保留最近使用的六个。命中只刷新新旧顺序，不重复保留；容量溢出只释放缓存自有的引用，仍打开的 tab 保留自己的引用。打开被拒的引用会被丢弃而不是缓存，插件卸载时释放全部条目。
 
 ### 目录派生
 
@@ -130,6 +134,7 @@ one-shot 和模式未知的 child 选用只读编辑器。可继续 child 经由
 - **单层发现会在中断后停止**：意外的读取拒绝会停止后续兄弟节点，并记录到控制台。重连可能在直接子节点读取前中断发现；需再次显式打开菜单来准备这一层。
 - **会话面板分栏没有层级激活**：显示分栏不读取任何内容，因此 Session 列表未缓存其目录的直接子智能体在分栏中没有展开箭头，直到其目录到达，例如打开它自己的对话后，或在兄弟会话的面包屑切换器中准备这一层后。
 - **`@` 引用仍是显示标题文本**：重复或改名后的 label 会有歧义，因此它们刻意不获得继续执行语义。
+- **刚关闭的对话最多保留六个 Session 窗口**：缓存对保留引用设了上限，但最近使用的六个对话会保持打开，直到被淘汰或插件卸载；没有按对话关闭缓存的开关。
 
 <a id="dev-note"></a>
 ### 开发备注
