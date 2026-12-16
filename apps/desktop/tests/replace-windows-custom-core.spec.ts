@@ -16,6 +16,8 @@ import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import {
   CUSTOM_CORE_PACKAGES,
+  CUSTOM_CORE_VERSION,
+  RELEASE_VERSION,
   replaceWindowsCustomCore,
 } from '../scripts/replace-windows-custom-core.ts'
 
@@ -47,7 +49,7 @@ function coreBytes(entry: typeof TOOLS): Buffer {
   try {
     mkdirSync(join(staging, 'package'))
     writeFileSync(join(staging, 'package', 'package.json'), JSON.stringify({
-      name: entry.name, version: '0.3.0-rc.1.unified.1',
+      name: entry.name, version: CUSTOM_CORE_VERSION,
     }))
     execFileSync('tar', ['-czf', join(staging, 'core.tgz'), '-C', staging, 'package'])
     const tarball = readFileSync(join(staging, 'core.tgz'))
@@ -104,7 +106,7 @@ it('replaces both official core tarballs with the controlled inputs', () => {
   const target = project()
   const officialTools = officialTarball(target.packedDsh, TOOLS)
   const officialSubagent = officialTarball(target.packedDsh, SUBAGENT)
-  const untouched = join(target.packedDsh, 'deepseek-ai-dsh-llm-0.3.0-rc.1.tgz')
+  const untouched = join(target.packedDsh, `deepseek-ai-dsh-llm-${RELEASE_VERSION}.tgz`)
   writeFileSync(untouched, Buffer.from('other package'))
 
   const result = replace(target)
@@ -122,7 +124,7 @@ it('replaces both official core tarballs with the controlled inputs', () => {
   expect(existsSync(officialTools)).toBe(false)
   expect(existsSync(officialSubagent)).toBe(false)
   expect(readdirSync(target.packedDsh).sort()).toEqual([
-    'deepseek-ai-dsh-llm-0.3.0-rc.1.tgz', TOOLS.packed, SUBAGENT.packed,
+    `deepseek-ai-dsh-llm-${RELEASE_VERSION}.tgz`, TOOLS.packed, SUBAGENT.packed,
   ].sort())
   expect(readFileSync(untouched)).toEqual(Buffer.from('other package'))
 })

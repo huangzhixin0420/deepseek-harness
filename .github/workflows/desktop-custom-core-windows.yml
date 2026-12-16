@@ -35,8 +35,8 @@ jobs:
         shell: pwsh
     env:
       DSH_TELEMETRY_DISABLED: '1'
-      # Official dsh-v0.3.0-rc.1 source; the baseline checkout pins the same commit.
-      BASELINE_OFFICIAL_COMMIT: bb6cdc38265d7e445b9ae6e18ff025cc918a9b87
+      # Official dsh-v0.3.0-rc.3 source; the baseline checkout pins the same commit.
+      BASELINE_OFFICIAL_COMMIT: 181d6850adc0aee018af2e4d66def7f42f23e3be
     steps:
       - name: Checkout official baseline source
         uses: actions/checkout@v7.0.1
