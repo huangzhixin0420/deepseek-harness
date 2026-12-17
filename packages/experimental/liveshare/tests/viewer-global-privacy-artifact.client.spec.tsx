@@ -193,8 +193,8 @@ describe('Assembled viewer page global configuration privacy', () => {
     expect(document.documentElement.lang).toBe(locale === 'zh' ? 'zh-CN' : 'en')
     expect(document.documentElement.style.colorScheme).toMatch(/^(light|dark)$/u)
     expect(document.body.style.getPropertyValue('--dsh-content-font-size')).toBe('14px')
-    expect(document.body.textContent).toContain('问题 51：fixture 历史消息')
-    expect(document.querySelector('pre.shiki code')).not.toBeNull()
+    // The opening history window holds the recent tail; the older fixture turns arrive from the same read.
+    expect(document.body.textContent).not.toContain('问题 51：fixture 历史消息')
     const delivered = document.querySelector<HTMLElement>('[data-presented-files-row]')
     if (delivered === null) throw new Error('assembled viewer page delivered-file card is missing')
     expect(within(delivered).getByText('demo.txt')).toBeDefined()
@@ -205,6 +205,8 @@ describe('Assembled viewer page global configuration privacy', () => {
     await waitFor(() => { expect(document.querySelector('[data-liveshare-viewer-seat="model"]')?.textContent).toMatch(/deepseek/iu) })
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: earlier })) })
     await waitFor(() => { expect(document.body.textContent).toContain('问题 50') }, { timeout: 15_000 })
+    expect(document.body.textContent).toContain('问题 51：fixture 历史消息')
+    expect(document.querySelector('pre.shiki code')).not.toBeNull()
     expect(relay.ordinaryCalls).toEqual(expect.arrayContaining(['session/page', 'session/attachment', 'models/catalog']))
 
     expect(context.get('remoteAccess')?.source('session', 'fx-alpha', 'session/prompt').getSnapshot()).toBe(true)
