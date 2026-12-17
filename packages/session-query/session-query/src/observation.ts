@@ -417,6 +417,7 @@ export class SessionObservationReader {
         source: 'window',
         header: cut.header,
         inheritedEventCount: cut.inheritedEventCount,
+        // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
         events: cut.events,
         cursor: cut.cursor,
         ...cut.projections === undefined ? {} : { projections: cut.projections },
@@ -646,6 +647,7 @@ class WindowSessionData implements ReadonlySessionData {
   }
 
   /** {@inheritDoc ReadonlySessionData.readEvents}; a start below the window throws. */
+  // oxlint-disable-next-line typescript/require-await -- async keeps an out-of-window read a rejection, not a synchronous throw
   async readEvents(
     fromSeq: SessionLogOffsetType = SessionLogOffset(0),
     toSeqExclusive?: SessionLogOffsetType,
