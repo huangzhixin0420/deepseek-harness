@@ -137,14 +137,10 @@ describe('Assembled liveshare viewer page', () => {
     // Chat surface never registers one for the shared Session.
     expect(document.querySelector('[data-actions-reveal]')).not.toBeNull()
     expect(screen.queryByRole('button', { name: 'Branch into a new conversation' })).toBeNull()
-    // The assembled conversation renders the fixture history through the real presentation plugins:
-    // a user turn, an assistant turn whose Markdown became a highlighted code block, and a tool card.
-    expect(document.body.textContent).toContain('问题 51：fixture 历史消息')
-    expect(document.body.textContent).toContain('Tool call')
-    const codeBlock = document.querySelector('pre.shiki')
-    expect(codeBlock).not.toBeNull()
-    expect(codeBlock?.querySelector('code')).not.toBeNull()
-    expect(document.body.textContent).toContain('echo · turn 52')
+    // The opening history window holds the recent tail; the older fixture turns arrive through the
+    // same read once the viewer asks for earlier history.
+    expect(document.body.textContent).toContain('问题 72：请完整列出全部一百条条目。')
+    expect(document.body.textContent).not.toContain('问题 51：fixture 历史消息')
     expect(document.querySelectorAll('[data-sample="bash"]').length).toBeGreaterThan(0)
     // A delivered file the transcript declares stays readable — its name and the sidebar preview —
     // and the menu that would open the file on the owner's machine stays closed.
@@ -166,6 +162,14 @@ describe('Assembled liveshare viewer page', () => {
     await waitFor(() => {
       expect(document.body.textContent).toContain('问题 50')
     }, { timeout: 15_000 })
+    // The earlier page renders through the real presentation plugins: a user turn, an assistant
+    // turn whose Markdown became a highlighted code block, and a tool card.
+    expect(document.body.textContent).toContain('问题 51：fixture 历史消息')
+    expect(document.body.textContent).toContain('Tool call')
+    const codeBlock = document.querySelector('pre.shiki')
+    expect(codeBlock).not.toBeNull()
+    expect(codeBlock?.querySelector('code')).not.toBeNull()
+    expect(document.body.textContent).toContain('echo · turn 52')
 
     // An attachment the transcript carries is readable too: the page reads the durable bytes through
     // the allowlisted attachment read and displays them the same way the owner's page does.
