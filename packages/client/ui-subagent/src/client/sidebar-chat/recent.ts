@@ -87,7 +87,10 @@ export class SubagentChatReferenceCache {
     for (const reference of entries) reference.release()
   }
 
-  /** @returns the number of addresses currently held. */
+  /**
+   * Current number of addresses the cache holds.
+   * @returns the number of addresses currently held.
+   */
   get size(): number {
     return this.entries.size
   }
