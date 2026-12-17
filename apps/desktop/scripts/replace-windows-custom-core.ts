@@ -17,10 +17,10 @@ import { basename, join } from 'node:path'
 export const CUSTOM_CORE_DIRECTORY = 'custom-core'
 
 /** Version the controlled core packages carry; it differs from the product release by one suffix. */
-export const CUSTOM_CORE_VERSION = '0.3.0-rc.3.unified.1'
+export const CUSTOM_CORE_VERSION = '0.3.0-rc.4.unified.1'
 
 /** Product release the controlled core packages extend. */
-export const RELEASE_VERSION = '0.3.0-rc.3'
+export const RELEASE_VERSION = '0.3.0-rc.4'
 
 /** One controlled core package the Windows unsigned build replaces. */
 export interface CustomCorePackage {
@@ -46,14 +46,14 @@ export const CUSTOM_CORE_PACKAGES: readonly CustomCorePackage[] = [
   {
     name: '@deepseek-ai/dsh-tools',
     tarball: `dsh-tools-${CUSTOM_CORE_VERSION}.tgz`,
-    bytes: 168558,
+    bytes: 168553,
     official: `deepseek-ai-dsh-tools-${RELEASE_VERSION}.tgz`,
     packed: `deepseek-ai-dsh-tools-${CUSTOM_CORE_VERSION}.tgz`,
   },
   {
     name: '@deepseek-ai/dsh-subagent',
     tarball: `dsh-subagent-${CUSTOM_CORE_VERSION}.tgz`,
-    bytes: 284283,
+    bytes: 284284,
     official: `deepseek-ai-dsh-subagent-${RELEASE_VERSION}.tgz`,
     packed: `deepseek-ai-dsh-subagent-${CUSTOM_CORE_VERSION}.tgz`,
   },

@@ -21,6 +21,9 @@ concurrency:
   group: desktop-custom-core-windows
   cancel-in-progress: false
 
+env:
+  DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: ${{ vars.DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER }}
+
 jobs:
   package:
     outputs:
@@ -35,8 +38,8 @@ jobs:
         shell: pwsh
     env:
       DSH_TELEMETRY_DISABLED: '1'
-      # Official dsh-v0.3.0-rc.3 source; the baseline checkout pins the same commit.
-      BASELINE_OFFICIAL_COMMIT: 181d6850adc0aee018af2e4d66def7f42f23e3be
+      # Official dsh-v0.3.0-rc.4 source; the baseline checkout pins the same commit.
+      BASELINE_OFFICIAL_COMMIT: 22a53e17f6b4c38096bfa655da76c46f2f9887b3
     steps:
       - name: Checkout official baseline source
         uses: actions/checkout@v7.0.1

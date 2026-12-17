@@ -19,7 +19,7 @@ const FIXTURE_ROOT = join(APP_ROOT, 'scripts', 'fixtures', 'unified-own-tool-plu
 const FIXTURE_MANIFEST = join(FIXTURE_ROOT, 'package.json')
 const FIXTURE_ENTRY = join(FIXTURE_ROOT, 'index.mjs')
 const CUSTOM_CORE_ROOT = join(APP_ROOT, 'resources', 'custom-core')
-const BASELINE_COMMIT = '181d6850adc0aee018af2e4d66def7f42f23e3be'
+const BASELINE_COMMIT = '22a53e17f6b4c38096bfa655da76c46f2f9887b3'
 const hasBuiltHost = [
   'vendor/cordis/lib/index.js',
   'vendor/loader/lib/index.js',
@@ -125,7 +125,7 @@ it('grants write access to the release job alone', () => {
   expect(writers).toEqual(['release'])
 })
 
-it('pins the baseline to the 0.3.0-rc.3 release commit', () => {
+it('pins the baseline to the 0.3.0-rc.4 release commit', () => {
   expect(packageJob.env?.['BASELINE_OFFICIAL_COMMIT']).toBe(BASELINE_COMMIT)
   const checkout = packageJob.steps.find(step => step.name === 'Checkout official baseline source')
   expect(checkout).toBeDefined()
@@ -305,8 +305,8 @@ it('isolates the fixture from the product package', () => {
 
 it('commits both controlled core tarballs with their digests', () => {
   for (const name of [
-    'dsh-tools-0.3.0-rc.3.unified.1.tgz',
-    'dsh-subagent-0.3.0-rc.3.unified.1.tgz',
+    'dsh-tools-0.3.0-rc.4.unified.1.tgz',
+    'dsh-subagent-0.3.0-rc.4.unified.1.tgz',
   ]) {
     const tarball = join(CUSTOM_CORE_ROOT, name)
     expect(existsSync(tarball)).toBe(true)

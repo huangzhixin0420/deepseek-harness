@@ -18,8 +18,8 @@ vi.mock('../scripts/replace-windows-custom-core.ts', () => ({
   CUSTOM_CORE_DIRECTORY: 'custom-core',
   replaceWindowsCustomCore: vi.fn(() => ({
     replacements: [
-      { destination: 'fixture-custom-core-tools', name: '@deepseek-ai/dsh-tools', sha256: 'fixture-tools', bytes: 168558 },
-      { destination: 'fixture-custom-core-subagent', name: '@deepseek-ai/dsh-subagent', sha256: 'fixture-subagent', bytes: 284283 },
+      { destination: 'fixture-custom-core-tools', name: '@deepseek-ai/dsh-tools', sha256: 'fixture-tools', bytes: 168553 },
+      { destination: 'fixture-custom-core-subagent', name: '@deepseek-ai/dsh-subagent', sha256: 'fixture-subagent', bytes: 284284 },
     ],
   })),
 }))
