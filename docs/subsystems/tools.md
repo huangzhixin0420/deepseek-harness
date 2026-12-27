@@ -933,20 +933,7 @@ include(registry: Pick<ToolRegistry, 'get' | 'getAll'>): () => void
 restrict(filter: ToolRestriction): () => void
 
 /**
- * Resolve one visible registration as a scope sees it, without going through
- * the selected root. Nearer contributions shadow farther ones, and a
- * restricted inherited tool reads as absent. A tool that confines another
- * reads the definition it will shadow here: a PTC root binds registrations
- * in programs without offering them as root entries.
- * @param name - the registered or included tool name.
- * @param scope - the viewing Agent or preset; omitted selects the unscoped view.
- * @returns the registration the scope resolves, or undefined when none is visible.
- * @throws ToolCompositionError when the deciding scope offers several definitions for the name.
- */
-getRegistration(name: string, scope?: ScopeKey): ToolDefinition | undefined
-
-/**
-* Read the complete registered catalog of a scope after near-scope
+ * Read the complete registered catalog of a scope after near-scope
  * shadowing, before restrictions and step-time conditions. Entries are
  * projected onto the model-facing schema fields; execution and presentation
  * callbacks are never returned and parameters are a detached copy. The
@@ -958,6 +945,18 @@ getRegistration(name: string, scope?: ScopeKey): ToolDefinition | undefined
  */
 catalog(scope?: ScopeKey): ToolSchema[]
 
+/**
+ * Resolve one visible registration as a scope sees it, without going through
+ * the selected root. Nearer contributions shadow farther ones, and a
+ * restricted inherited tool reads as absent. A tool that confines another
+ * reads the definition it will shadow here: a PTC root binds registrations
+ * in programs without offering them as root entries.
+ * @param name - the registered or included tool name.
+ * @param scope - the viewing Agent or preset; omitted selects the unscoped view.
+ * @returns the registration the scope resolves, or undefined when none is visible.
+ * @throws ToolCompositionError when the deciding scope offers several definitions for the name.
+ */
+getRegistration(name: string, scope?: ScopeKey): ToolDefinition | undefined
 
 /**
  * Resolve one entry of the root a scope selects: a native root resolves the
