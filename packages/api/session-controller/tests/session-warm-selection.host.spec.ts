@@ -118,7 +118,8 @@ async function publishAgent(ctx: Context, sessionId: SessionId): Promise<Agent> 
     cancel: vi.fn(),
     runMaintenance: () => Promise.reject(new Error('stub Agent has no maintenance')),
   } as unknown as Agent
-  await ctx.agents.register(agent)
+  const detach = ctx.agents.enter(agent)
+  ctx.effect(() => detach, 'session-warm-selection: detach stub agent')
   return agent
 }
 

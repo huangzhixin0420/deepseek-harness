@@ -13,6 +13,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { makeTranslate, responsiveHooks } from '@deepseek-ai/dsh-client-test-runtime'
 import type { ModelProviderGroup } from '@deepseek-ai/dsh-api-settings-controller/types'
 import type { ModelSelection } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { TeamProjection } from '@deepseek-ai/dsh-agent-team/client'
 import type { ComponentProps } from 'react'
 import type { ModelDirectoryState } from '../src/client/directory.ts'
 import { ModelSelect } from '../src/client/ModelSelect.tsx'
@@ -148,6 +149,8 @@ function seat(available: boolean, store: DirectoryStore): SeatProps {
     select: vi.fn(async () => ({ ok: true as const, value: undefined })),
     t: makeTranslate(zh),
     renderSlot: renderFallback,
+    useProjection: (_key: 'agentTeam', select?: (value: TeamProjection | undefined) => unknown) =>
+      select === undefined ? undefined : select(undefined),
   } as unknown as SeatProps
 }
 

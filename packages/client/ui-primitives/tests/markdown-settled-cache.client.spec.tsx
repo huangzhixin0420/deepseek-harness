@@ -51,6 +51,21 @@ describe('MarkdownText settled render cache', () => {
     expect(third.container.innerHTML).toBe(html)
   })
 
+  it('keys settled entries by textInteractionSource as well as source text', () => {
+    const text = '访问 [示例](https://example.com)。'
+    const start = settledParses()
+    const first = render(<MarkdownText text={text} labels={LABELS} textInteractionSource />)
+    first.unmount()
+
+    const second = render(<MarkdownText text={text} labels={LABELS} textInteractionSource={false} />)
+    expect(settledParses() - start).toBe(2)
+    second.unmount()
+
+    const third = render(<MarkdownText text={text} labels={equalLabels()} textInteractionSource={false} />)
+    expect(settledParses() - start).toBe(2)
+    third.unmount()
+  })
+
   it('keeps the per-mount image load while reusing the elements', () => {
     const pathImages: MarkdownPathImages = { resolve: () => 'http://127.0.0.1:3080/api/file?path=%2Ftmp%2Fgraph.png' }
     const text = '见 ![示意图](/tmp/graph.png)。'
