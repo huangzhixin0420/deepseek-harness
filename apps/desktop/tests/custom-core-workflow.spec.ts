@@ -19,7 +19,7 @@ const FIXTURE_ROOT = join(APP_ROOT, 'scripts', 'fixtures', 'unified-own-tool-plu
 const FIXTURE_MANIFEST = join(FIXTURE_ROOT, 'package.json')
 const FIXTURE_ENTRY = join(FIXTURE_ROOT, 'index.mjs')
 const CUSTOM_CORE_ROOT = join(APP_ROOT, 'resources', 'custom-core')
-const BASELINE_COMMIT = 'bb6cdc38265d7e445b9ae6e18ff025cc918a9b87'
+const BASELINE_COMMIT = 'a27af8b2726eccfcbdbffc1c79b5100248bb81bc'
 const hasBuiltHost = [
   'vendor/cordis/lib/index.js',
   'vendor/loader/lib/index.js',
@@ -125,7 +125,7 @@ it('grants write access to the release job alone', () => {
   expect(writers).toEqual(['release'])
 })
 
-it('pins the baseline to the 0.3.0-rc.1 release commit', () => {
+it('pins the baseline to the 0.4.0-rc.1 release commit', () => {
   expect(packageJob.env?.['BASELINE_OFFICIAL_COMMIT']).toBe(BASELINE_COMMIT)
   const checkout = packageJob.steps.find(step => step.name === 'Checkout official baseline source')
   expect(checkout).toBeDefined()
@@ -155,7 +155,7 @@ it('lets the package job finish instead of refusing a release request', () => {
   })
 })
 
-it('writes the Windows packaging environment the 0.3.0 release reads', () => {
+it('writes the Windows packaging environment the 0.4.0 release reads', () => {
   const step = packageJob.steps.find(step => step.name === 'Write the unsigned Windows packaging environment')
   expect(step).toBeDefined()
   const script = step!.run ?? ''
@@ -249,7 +249,7 @@ it('ships an acceptance script with the documented parameters and report fields'
   }
   expect(script).toContain('finally')
   expect(script).toContain('exit 1')
-  // The 0.3.0 core lists the registered names in `catalog()`; the runner asserts that listing.
+  // The 0.4.0 core lists the registered names in `catalog()`; the runner asserts that listing.
   expect(script).toContain('catalog lists the own tool')
 })
 
@@ -294,7 +294,7 @@ it('isolates the fixture from the product package', () => {
   expect(entry).toContain("const INHERITED_TOOL = 'fixture_unified_inherited_tool'")
   expect(entry).toContain('includeOwn: true')
   expect(entry).toContain('allow: [INHERITED_TOOL]')
-  // The 0.3.0 core exposes `catalog()`; the official baseline has none, so the fixture falls back.
+  // The 0.4.0 core exposes `catalog()`; the official baseline has none, so the fixture falls back.
   expect(entry).toContain('ctx.tools.catalog(key)')
   expect(entry).toContain('ctx.tools.getAll(key)')
 
@@ -305,8 +305,8 @@ it('isolates the fixture from the product package', () => {
 
 it('commits both controlled core tarballs with their digests', () => {
   for (const name of [
-    'dsh-tools-0.3.0-rc.1.unified.1.tgz',
-    'dsh-subagent-0.3.0-rc.1.unified.1.tgz',
+    'dsh-tools-0.4.0-rc.1.unified.1.tgz',
+    'dsh-subagent-0.4.0-rc.1.unified.1.tgz',
   ]) {
     const tarball = join(CUSTOM_CORE_ROOT, name)
     expect(existsSync(tarball)).toBe(true)
