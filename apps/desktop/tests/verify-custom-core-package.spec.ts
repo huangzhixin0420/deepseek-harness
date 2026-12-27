@@ -343,23 +343,23 @@ it('rejects a missing sidecar', () => {
 })
 
 it('rejects a packaged application whose Desktop version is not the release', async () => {
-  const built = await fixture({ desktopVersion: '0.3.0-rc.0' })
-  await expect(audit(built)).rejects.toThrow(`application package is ${DESKTOP}@0.3.0-rc.0; expected ${DESKTOP}@${RELEASE_VERSION}`)
+  const built = await fixture({ desktopVersion: '0.4.0-rc.0' })
+  await expect(audit(built)).rejects.toThrow(`application package is ${DESKTOP}@0.4.0-rc.0; expected ${DESKTOP}@${RELEASE_VERSION}`)
 })
 
 it('rejects a package set whose dsh record is not the release', async () => {
-  const built = await fixture({ dshVersion: '0.3.0-rc.0' })
-  await expect(audit(built)).rejects.toThrow(`${DSH}@0.3.0-rc.0 does not match Desktop ${RELEASE_VERSION}`)
+  const built = await fixture({ dshVersion: '0.4.0-rc.0' })
+  await expect(audit(built)).rejects.toThrow(`${DSH}@0.4.0-rc.0 does not match Desktop ${RELEASE_VERSION}`)
 })
 
 it('rejects a package set whose desktop host record is not the release', async () => {
-  const built = await fixture({ hostVersion: '0.3.0-rc.0' })
-  await expect(audit(built)).rejects.toThrow(`${HOST}@0.3.0-rc.0 does not match Desktop ${RELEASE_VERSION}`)
+  const built = await fixture({ hostVersion: '0.4.0-rc.0' })
+  await expect(audit(built)).rejects.toThrow(`${HOST}@0.4.0-rc.0 does not match Desktop ${RELEASE_VERSION}`)
 })
 
 it('rejects a runtime whose release version is not the expected one', async () => {
-  const built = await fixture({ releaseVersion: '0.3.0-rc.0' })
-  await expect(audit(built)).rejects.toThrow(`bundled 0.3.0-rc.0 is not the expected ${RELEASE_VERSION}`)
+  const built = await fixture({ releaseVersion: '0.4.0-rc.0' })
+  await expect(audit(built)).rejects.toThrow(`bundled 0.4.0-rc.0 is not the expected ${RELEASE_VERSION}`)
 })
 
 it('rejects a runtime that does not declare the custom core as a shared package', async () => {

@@ -325,7 +325,7 @@ function Assert-OwnToolObservation {
     Add-Check "$prefix registered" $registered "catalog entries: $($catalog -join ', ')"
     Add-Check "$prefix fixture loaded in the Host" ([bool](Get-JsonField $host_ 'loadedFixture' $false)) 'the fixture reports its own load from inside the Host process'
     Add-Check "$prefix inherited tool present" ([bool](Get-JsonField $Observation 'inheritedToolPresent' $false)) "the scope allow-list names $inheritedTool"
-    # The 0.3.0 core lists every registered name in `catalog()` and grants execution through `getAll()`.
+    # The 0.4.0 custom core lists every registered name in `catalog()` and grants execution through `getAll()`.
     # The official baseline has no `catalog()`, so its listing stands in for one.
     Add-Check "$prefix catalog lists the own tool" ($catalog -contains $ownTool) "catalog entries: $($catalog -join ', ')"
     if ($ExpectAdmitted) {
