@@ -419,7 +419,7 @@ export class ToolsService extends Service implements ToolRegistry {
       const layers = this.layers.chainLayers(scope)
       const own = this.layers.peek(scope)
       const owned = own?.candidate(name, scope)
-      if (owned !== undefined && own.admits(name, true)) return owned
+      if (own !== undefined && owned !== undefined && own.admits(name, true)) return owned
       if (!layers.every(layer => layer.admits(name, false))) return undefined
       for (const layer of layers.toReversed()) {
         if (layer === own) continue
